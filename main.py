@@ -2,6 +2,7 @@
 # pip install -U discord.py
 
 import discord
+import os
 from dotenv import load_dotenv
 from discord import app_commands, ui
 from discord.ext import commands
