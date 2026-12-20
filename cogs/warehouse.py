@@ -1,11 +1,16 @@
 
 import asyncio
+import logging
+import time
+from datetime import datetime
+
 import discord
 from discord import ui
-from datetime import datetime
 
 from cogs.base import BaseView, BaseModal
 
+
+logger = logging.getLogger("rmrp_bot")
 
 _wh_temp = None
 _post_panel = None
@@ -16,6 +21,24 @@ _find_channel = None
 _get_static = None
 _mark_decided = None
 _msk = None
+
+_decision_locks = {}
+_decided_messages = set()
+
+TEMP_TTL = 600
+
+WAREHOUSE_FIELDS_1 = (
+    "Аптечки",
+    "Сотики",
+    "Оружие",
+    "Материалы",
+    "Обезбол",
+)
+
+WAREHOUSE_FIELDS_2 = (
+    "Дефики",
+    "Другое",
+)
 
 
 def configure_warehouse(
@@ -44,52 +67,164 @@ def configure_warehouse(
     _msk = msk
 
 
+def _get_decision_lock(message_id):
+    lock = _decision_locks.get(message_id)
+
+    if lock is None:
+        lock = asyncio.Lock()
+        _decision_locks[message_id] = lock
+
+    return lock
+
+
+def _is_decided(message):
+    if message.id in _decided_messages:
+        return True
+
+    if message.embeds:
+        description = message.embeds[0].description or ""
+
+        if "Рассмотрел -" in description:
+            return True
+
+    if not message.components:
+        return True
+
+    return False
+
+
+def _clean(value):
+    return str(value or "").strip()
+
+
+def _cleanup_temp():
+    now = time.monotonic()
+
+    for user_id, data in list(_wh_temp.items()):
+        if not isinstance(data, dict):
+            _wh_temp.pop(user_id, None)
+            continue
+
+        created_at = data.get("created_at")
+
+        if not isinstance(created_at, (int, float)):
+            _wh_temp.pop(user_id, None)
+            continue
+
+        if now - created_at > TEMP_TTL:
+            _wh_temp.pop(user_id, None)
+
+
+def _temp_data_valid(data):
+    if not isinstance(data, dict):
+        return False
+
+    created_at = data.get("created_at")
+
+    if not isinstance(created_at, (int, float)):
+        return False
+
+    if time.monotonic() - created_at > TEMP_TTL:
+        return False
+
+    values = data.get("values")
+
+    if not isinstance(values, dict):
+        return False
+
+    return True
+
+
+async def _safe_post_panel(channel):
+    try:
+        await _post_panel(
+            channel,
+            "warehouse",
+            _warehouse_panel_embed,
+            WarehousePanelView(),
+        )
+    except Exception:
+        logger.exception(
+            "Не удалось опубликовать панель склада в канале %s",
+            getattr(channel, "id", "unknown"),
+        )
+
+
 class WarehouseModal1(BaseModal):
     def __init__(self):
         super().__init__(title="Запрос склада — часть 1 из 2")
 
-        self.add_item(ui.TextInput(
-            label="Аптечки",
-            max_length=100,
-            required=False,
-            placeholder="кол-во или —",
-        ))
-        self.add_item(ui.TextInput(
-            label="Сотики",
-            max_length=100,
-            required=False,
-            placeholder="кол-во или —",
-        ))
-        self.add_item(ui.TextInput(
-            label="Оружие",
-            max_length=100,
-            required=False,
-            placeholder="кол-во или —",
-        ))
-        self.add_item(ui.TextInput(
-            label="Материалы",
-            max_length=100,
-            required=False,
-            placeholder="кол-во или —",
-        ))
-        self.add_item(ui.TextInput(
-            label="Обезбол",
-            max_length=100,
-            required=False,
-            placeholder="кол-во или —",
-        ))
+        self.add_item(
+            ui.TextInput(
+                label="Аптечки",
+                max_length=100,
+                required=False,
+                placeholder="кол-во или —",
+            )
+        )
+
+        self.add_item(
+            ui.TextInput(
+                label="Сотики",
+                max_length=100,
+                required=False,
+                placeholder="кол-во или —",
+            )
+        )
+
+        self.add_item(
+            ui.TextInput(
+                label="Оружие",
+                max_length=100,
+                required=False,
+                placeholder="кол-во или —",
+            )
+        )
+
+        self.add_item(
+            ui.TextInput(
+                label="Материалы",
+                max_length=100,
+                required=False,
+                placeholder="кол-во или —",
+            )
+        )
+
+        self.add_item(
+            ui.TextInput(
+                label="Обезбол",
+                max_length=100,
+                required=False,
+                placeholder="кол-во или —",
+            )
+        )
 
     async def on_submit(self, interaction):
+        if interaction.guild is None or interaction.channel is None:
+            await interaction.response.send_message(
+                "Запрос склада можно отправить только на сервере.",
+                ephemeral=True,
+            )
+            return
+
+        _cleanup_temp()
+
         _wh_temp[interaction.user.id] = {
-            "Аптечки": self.children[0].value,
-            "Сотики": self.children[1].value,
-            "Оружие": self.children[2].value,
-            "Материалы": self.children[3].value,
-            "Обезбол": self.children[4].value,
+            "values": {
+                "Аптечки": _clean(self.children[0].value),
+                "Сотики": _clean(self.children[1].value),
+                "Оружие": _clean(self.children[2].value),
+                "Материалы": _clean(self.children[3].value),
+                "Обезбол": _clean(self.children[4].value),
+            },
+            "guild_id": interaction.guild.id,
+            "channel_id": interaction.channel.id,
+            "created_at": time.monotonic(),
         }
 
         await interaction.response.send_message(
-            "Часть 1 сохранена! Нажми кнопку, чтобы заполнить часть 2 (Дефики, Другое).",
+            "Часть 1 сохранена! Нажми кнопку, чтобы заполнить часть 2 "
+            "(Дефики, Другое).",
             ephemeral=True,
             view=WarehouseStep2View(),
         )
@@ -106,6 +241,32 @@ class WarehouseStep2View(BaseView):
         custom_id="wh_step2_btn",
     )
     async def step2(self, interaction, _):
+        _cleanup_temp()
+
+        data = _wh_temp.get(interaction.user.id)
+
+        if not _temp_data_valid(data):
+            _wh_temp.pop(interaction.user.id, None)
+
+            await interaction.response.send_message(
+                "Данные первой части не найдены или срок их хранения истёк. "
+                "Начни заново с кнопки «Запросить склад».",
+                ephemeral=True,
+            )
+            return
+
+        if (
+            interaction.guild is None
+            or interaction.guild.id != data.get("guild_id")
+            or interaction.channel is None
+            or interaction.channel.id != data.get("channel_id")
+        ):
+            await interaction.response.send_message(
+                "Продолжить запрос можно только в том же канале сервера.",
+                ephemeral=True,
+            )
+            return
+
         await interaction.response.send_modal(WarehouseModal2())
 
 
@@ -113,30 +274,70 @@ class WarehouseModal2(BaseModal):
     def __init__(self):
         super().__init__(title="Запрос склада — часть 2 из 2")
 
-        self.add_item(ui.TextInput(
-            label="Дефики",
-            max_length=100,
-            required=False,
-            placeholder="кол-во или —",
-        ))
-        self.add_item(ui.TextInput(
-            label="Другое",
-            style=discord.TextStyle.paragraph,
-            max_length=200,
-            required=False,
-        ))
+        self.add_item(
+            ui.TextInput(
+                label="Дефики",
+                max_length=100,
+                required=False,
+                placeholder="кол-во или —",
+            )
+        )
+
+        self.add_item(
+            ui.TextInput(
+                label="Другое",
+                style=discord.TextStyle.paragraph,
+                max_length=200,
+                required=False,
+            )
+        )
 
     async def on_submit(self, interaction):
-        vals = _wh_temp.pop(interaction.user.id, None)
-
-        if not vals:
-            return await interaction.response.send_message(
-                "Данные первой части не найдены — начни заново с кнопки «Запросить склад».",
+        if interaction.guild is None or interaction.channel is None:
+            await interaction.response.send_message(
+                "Запрос можно завершить только на сервере.",
                 ephemeral=True,
             )
+            return
 
-        vals["Дефики"] = self.children[0].value
-        vals["Другое"] = self.children[1].value
+        _cleanup_temp()
+
+        data = _wh_temp.get(interaction.user.id)
+
+        if not _temp_data_valid(data):
+            _wh_temp.pop(interaction.user.id, None)
+
+            await interaction.response.send_message(
+                "Данные первой части не найдены или срок их хранения истёк. "
+                "Начни заново с кнопки «Запросить склад».",
+                ephemeral=True,
+            )
+            return
+
+        if (
+            interaction.guild.id != data.get("guild_id")
+            or interaction.channel.id != data.get("channel_id")
+        ):
+            await interaction.response.send_message(
+                "Продолжить запрос можно только в исходном канале.",
+                ephemeral=True,
+            )
+            return
+
+        vals = {
+            field: _clean(data["values"].get(field))
+            for field in WAREHOUSE_FIELDS_1
+        }
+
+        vals["Дефики"] = _clean(self.children[0].value)
+        vals["Другое"] = _clean(self.children[1].value)
+
+        if not any(vals.values()):
+            await interaction.response.send_message(
+                "Запрос пустой. Укажи хотя бы одну позицию.",
+                ephemeral=True,
+            )
+            return
 
         user = interaction.user
 
@@ -163,24 +364,41 @@ class WarehouseModal2(BaseModal):
             text=f"ID заявителя: {user.id} • Тип: СКЛАД"
         )
 
-        await interaction.response.send_message(
-            "Запрос отправлен!",
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            await interaction.channel.send(
+                content=user.mention,
+                embed=emb,
+                view=WarehouseDecideView(),
+            )
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "Бот не может опубликовать запрос. "
+                "Проверь права на отправку сообщений и встраивание ссылок.",
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException:
+            logger.exception(
+                "Не удалось отправить запрос склада от %s",
+                user.id,
+            )
+            await interaction.followup.send(
+                "Не удалось отправить запрос. Попробуй позже.",
+                ephemeral=True,
+            )
+            return
+
+        _wh_temp.pop(user.id, None)
+
+        await interaction.followup.send(
+            "Запрос склада отправлен на рассмотрение!",
             ephemeral=True,
         )
 
-        await interaction.channel.send(
-            f"{user.mention}",
-            embed=emb,
-            view=WarehouseDecideView(),
-        )
-
         asyncio.create_task(
-            _post_panel(
-                interaction.channel,
-                "warehouse",
-                _warehouse_panel_embed,
-                WarehousePanelView(),
-            )
+            _safe_post_panel(interaction.channel)
         )
 
 
@@ -203,19 +421,62 @@ class WarehouseDecideView(BaseView):
         super().__init__(timeout=None)
 
     async def _common(self, interaction):
-        if not await _staff_check(interaction):
-            return False
-
-        applicant_id, _, _ = _parse_footer(interaction.message)
-
-        if applicant_id is None:
+        if interaction.guild is None or interaction.message is None:
             await interaction.response.send_message(
-                "Не удалось разобрать запрос.",
+                "Не удалось определить сервер или запрос.",
                 ephemeral=True,
             )
-            return False
+            return None
 
-        return True
+        try:
+            allowed = await _staff_check(interaction)
+        except Exception:
+            logger.exception(
+                "Ошибка проверки прав при рассмотрении запроса склада"
+            )
+
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "Не удалось проверить права. Попробуй позже.",
+                    ephemeral=True,
+                )
+            return None
+
+        if not allowed:
+            return None
+
+        try:
+            applicant_id, request_type, emb = _parse_footer(
+                interaction.message
+            )
+        except Exception:
+            logger.exception(
+                "Не удалось разобрать запрос склада %s",
+                interaction.message.id,
+            )
+            applicant_id = None
+            request_type = None
+            emb = None
+
+        if (
+            applicant_id is None
+            or request_type != "СКЛАД"
+            or emb is None
+        ):
+            await interaction.response.send_message(
+                "Не удалось определить заявителя или тип запроса.",
+                ephemeral=True,
+            )
+            return None
+
+        if applicant_id == interaction.user.id:
+            await interaction.response.send_message(
+                "Нельзя одобрять или отклонять собственный запрос.",
+                ephemeral=True,
+            )
+            return None
+
+        return applicant_id, emb
 
     @discord.ui.button(
         label="Одобрить",
@@ -224,51 +485,172 @@ class WarehouseDecideView(BaseView):
         custom_id="wh_approve",
     )
     async def approve(self, interaction, _):
-        if not await self._common(interaction):
+        result = await self._common(interaction)
+
+        if result is None:
             return
 
-        applicant_id, _, emb = _parse_footer(interaction.message)
+        applicant_id, emb = result
+        message = interaction.message
+        message_id = message.id
 
-        member = (
-            interaction.guild.get_member(applicant_id)
-            or await interaction.guild.fetch_member(applicant_id)
-        )
+        async with _get_decision_lock(message_id):
+            if _is_decided(message):
+                await interaction.response.send_message(
+                    "Этот запрос уже был обработан.",
+                    ephemeral=True,
+                )
+                return
 
-        ch = _find_channel(interaction.guild, "аудит склад")
+            await interaction.response.defer(ephemeral=True)
 
-        if ch:
+            try:
+                member = (
+                    interaction.guild.get_member(applicant_id)
+                    or await interaction.guild.fetch_member(applicant_id)
+                )
+            except discord.NotFound:
+                await interaction.followup.send(
+                    "Заявитель больше не состоит на сервере.",
+                    ephemeral=True,
+                )
+                return
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    "Бот не может получить данные заявителя.",
+                    ephemeral=True,
+                )
+                return
+            except discord.HTTPException:
+                logger.exception(
+                    "Не удалось получить участника %s",
+                    applicant_id,
+                )
+                await interaction.followup.send(
+                    "Не удалось получить заявителя. Попробуй позже.",
+                    ephemeral=True,
+                )
+                return
+
+            try:
+                audit_channel = _find_channel(
+                    interaction.guild,
+                    "аудит склада",
+                )
+            except Exception:
+                logger.exception(
+                    "Ошибка поиска канала аудита склада"
+                )
+                audit_channel = None
+
+            if audit_channel is None:
+                await interaction.followup.send(
+                    "Не найден канал «Аудит склада». "
+                    "Проверь ID канала и настройки бота. "
+                    "Запрос оставлен без решения.",
+                    ephemeral=True,
+                )
+                return
+
             items = "\n".join(
-                f"**{f.name}:** {f.value}"
-                for f in emb.fields
-            )
+                f"**{field.name}:** {field.value}"
+                for field in emb.fields
+            ) or "Позиции не указаны"
 
-            aemb = discord.Embed(
+            if len(items) > 4000:
+                items = items[:3990] + "\n…"
+
+            try:
+                moderator_static = _get_static(interaction.user.id) or "Не указан"
+                applicant_static = _get_static(applicant_id) or "Не указан"
+            except Exception:
+                logger.exception(
+                    "Не удалось получить статики для аудита склада"
+                )
+                await interaction.followup.send(
+                    "Не удалось получить кадровые данные. "
+                    "Запрос оставлен без решения.",
+                    ephemeral=True,
+                )
+                return
+
+            audit_embed = discord.Embed(
                 title="🪓 ВЫДАЧА СО СКЛАДА",
                 description=(
                     f"{interaction.user.mention} "
-                    f"(`{_get_static(interaction.user.id)}`) "
-                    f"выдал {member.mention} "
-                    f"(`{_get_static(applicant_id)}`):"
+                    f"(`{moderator_static}`) "
+                    f"одобрил запрос для {member.mention} "
+                    f"(`{applicant_static}`):"
                 ),
                 color=discord.Color.orange(),
                 timestamp=datetime.now(_msk),
             )
 
-            aemb.add_field(
-                name="Выдано",
+            audit_embed.add_field(
+                name="Запрошено",
                 value=items,
                 inline=False,
             )
-            aemb.set_footer(text="Аудит склада • ВС РФ")
 
-            await ch.send(embed=aemb)
+            audit_embed.set_footer(
+                text="Аудит склада • ВС РФ"
+            )
 
-        await _mark_decided(interaction, "✅")
+            try:
+                await audit_channel.send(embed=audit_embed)
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    "Нет прав на отправку сообщения в канал аудита склада. "
+                    "Запрос оставлен без решения.",
+                    ephemeral=True,
+                )
+                return
+            except discord.HTTPException:
+                logger.exception(
+                    "Не удалось записать выдачу в аудит склада"
+                )
+                await interaction.followup.send(
+                    "Не удалось записать выдачу в аудит склада. "
+                    "Запрос оставлен без решения.",
+                    ephemeral=True,
+                )
+                return
 
-        await interaction.response.send_message(
-            "Запрос одобрен, аудит записан.",
-            ephemeral=True,
-        )
+            # Аудит уже записан. Не допускаем повторной записи,
+            # даже если обновление исходного сообщения завершится ошибкой.
+            _decided_messages.add(message_id)
+
+            try:
+                marked = await _mark_decided(
+                    interaction,
+                    "✅",
+                )
+            except Exception:
+                logger.exception(
+                    "Не удалось обновить одобренный запрос склада %s",
+                    message_id,
+                )
+                await interaction.followup.send(
+                    "Запись в аудит добавлена, но не удалось обновить "
+                    "сам запрос. Повторное одобрение заблокировано "
+                    "в текущем сеансе. Проверь сообщение вручную.",
+                    ephemeral=True,
+                )
+                return
+
+            if marked is False:
+                await interaction.followup.send(
+                    "Запись в аудит добавлена, но не удалось завершить "
+                    "обновление запроса. Проверь сообщение вручную.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.followup.send(
+                f"Запрос одобрен. Запись добавлена в аудит склада. "
+                f"Заявитель: {member.mention}",
+                ephemeral=True,
+            )
 
     @discord.ui.button(
         label="Отказать",
@@ -277,12 +659,49 @@ class WarehouseDecideView(BaseView):
         custom_id="wh_deny",
     )
     async def deny(self, interaction, _):
-        if not await self._common(interaction):
+        result = await self._common(interaction)
+
+        if result is None:
             return
 
-        await _mark_decided(interaction, "❌")
+        message_id = interaction.message.id
 
-        await interaction.response.send_message(
-            "Запрос отклонён.",
-            ephemeral=True,
-        )
+        async with _get_decision_lock(message_id):
+            if _is_decided(interaction.message):
+                await interaction.response.send_message(
+                    "Этот запрос уже был обработан.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True)
+
+            try:
+                marked = await _mark_decided(
+                    interaction,
+                    "❌",
+                )
+            except Exception:
+                logger.exception(
+                    "Не удалось отклонить запрос склада %s",
+                    message_id,
+                )
+                await interaction.followup.send(
+                    "Не удалось обновить запрос. Проверь права бота.",
+                    ephemeral=True,
+                )
+                return
+
+            if marked is False:
+                await interaction.followup.send(
+                    "Не удалось завершить обработку запроса.",
+                    ephemeral=True,
+                )
+                return
+
+            _decided_messages.add(message_id)
+
+            await interaction.followup.send(
+                "Запрос склада отклонён.",
+                ephemeral=True,
+            )

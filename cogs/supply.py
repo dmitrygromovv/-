@@ -1,11 +1,15 @@
 
 import asyncio
+import logging
+from datetime import datetime
+
 import discord
 from discord import ui
-from datetime import datetime
 
 from cogs.base import BaseView
 
+
+logger = logging.getLogger("rmrp_bot")
 
 _get_org = None
 _post_panel = None
@@ -14,6 +18,15 @@ _staff_check = None
 _parse_footer = None
 _mark_decided = None
 _msk = None
+
+_decision_locks = {}
+_decided_messages = set()
+
+SUPPLY_TYPES = (
+    "ОБ-7",
+    "РЛС",
+    "ВС",
+)
 
 
 def configure_supply(
@@ -37,12 +50,53 @@ def configure_supply(
     _msk = msk
 
 
-def _quick_select(options, callback):
-    class SelectView(BaseView):
-        def __init__(self):
-            super().__init__(timeout=120)
-            self.add_item(Select())
+def _get_decision_lock(message_id):
+    lock = _decision_locks.get(message_id)
 
+    if lock is None:
+        lock = asyncio.Lock()
+        _decision_locks[message_id] = lock
+
+    return lock
+
+
+def _is_decided(message):
+    if message.id in _decided_messages:
+        return True
+
+    if not message.embeds:
+        return False
+
+    embed = message.embeds[0]
+    description = embed.description or ""
+
+    # Основной признак — отметка о рассмотрении в сообщении.
+    if "Рассмотрел -" in description:
+        return True
+
+    # Если компоненты уже удалены, повторное решение невозможно.
+    if not message.components:
+        return True
+
+    return False
+
+
+async def _safe_post_panel(channel):
+    try:
+        await _post_panel(
+            channel,
+            "supply",
+            _supply_panel_embed,
+            SupplyPanelView(),
+        )
+    except Exception:
+        logger.exception(
+            "Не удалось опубликовать панель поставок в канале %s",
+            getattr(channel, "id", "unknown"),
+        )
+
+
+def _quick_select(options, callback):
     class Select(ui.Select):
         def __init__(self):
             super().__init__(
@@ -54,6 +108,11 @@ def _quick_select(options, callback):
 
         async def callback(self, interaction):
             await callback(interaction)
+
+    class SelectView(BaseView):
+        def __init__(self):
+            super().__init__(timeout=120)
+            self.add_item(Select())
 
     return SelectView()
 
@@ -70,13 +129,59 @@ class SupplyPanelView(BaseView):
     )
     async def request(self, interaction, _):
         options = [
-            discord.SelectOption(label=t, value=t)
-            for t in ("ОБ-7", "РЛС", "ВС")
+            discord.SelectOption(
+                label=supply_type,
+                value=supply_type,
+            )
+            for supply_type in SUPPLY_TYPES
         ]
 
         async def on_pick(sel_interaction):
-            supply_type = sel_interaction.data["values"][0]
+            if (
+                sel_interaction.guild is None
+                or sel_interaction.channel is None
+            ):
+                await sel_interaction.response.send_message(
+                    "Запрос можно отправить только на сервере.",
+                    ephemeral=True,
+                )
+                return
+
+            values = sel_interaction.data.get("values", [])
+
+            if (
+                len(values) != 1
+                or values[0] not in SUPPLY_TYPES
+            ):
+                await sel_interaction.response.send_message(
+                    "Выбран недопустимый тип поставки.",
+                    ephemeral=True,
+                )
+                return
+
             user = sel_interaction.user
+            supply_type = values[0]
+
+            try:
+                organization = _get_org(user.id)
+            except Exception:
+                logger.exception(
+                    "Ошибка получения организации участника %s",
+                    user.id,
+                )
+                organization = None
+
+            if (
+                not organization
+                or not str(organization).strip()
+                or str(organization).strip() == "—"
+            ):
+                await sel_interaction.response.send_message(
+                    "Не удалось определить твою организацию. "
+                    "Обратись в отдел кадров для проверки данных.",
+                    ephemeral=True,
+                )
+                return
 
             emb = discord.Embed(
                 title="📦 Запрос поставки",
@@ -84,42 +189,62 @@ class SupplyPanelView(BaseView):
                 color=discord.Color.green(),
                 timestamp=datetime.now(_msk),
             )
+
             emb.add_field(
                 name="Запросил",
                 value=user.mention,
                 inline=False,
             )
+
             emb.add_field(
                 name="Организация",
-                value=_get_org(user.id),
+                value=str(organization)[:1024],
                 inline=False,
             )
+
             emb.add_field(
                 name="Тип поставки",
                 value=supply_type,
                 inline=False,
             )
+
             emb.set_footer(
                 text=f"ID заявителя: {user.id} • Тип: ПОСТАВКА"
             )
 
-            await sel_interaction.response.send_message(
-                "Запрос отправлен!",
+            await sel_interaction.response.defer(ephemeral=True)
+
+            try:
+                await sel_interaction.channel.send(
+                    embed=emb,
+                    view=SupplyDecideView(),
+                )
+            except discord.Forbidden:
+                await sel_interaction.followup.send(
+                    "Бот не может опубликовать запрос. "
+                    "Проверь права на отправку сообщений и "
+                    "встраивание ссылок.",
+                    ephemeral=True,
+                )
+                return
+            except discord.HTTPException:
+                logger.exception(
+                    "Не удалось отправить запрос поставки от %s",
+                    user.id,
+                )
+                await sel_interaction.followup.send(
+                    "Не удалось отправить запрос. Попробуй позже.",
+                    ephemeral=True,
+                )
+                return
+
+            await sel_interaction.followup.send(
+                "Запрос на поставку отправлен!",
                 ephemeral=True,
             )
 
-            await sel_interaction.channel.send(
-                embed=emb,
-                view=SupplyDecideView(),
-            )
-
             asyncio.create_task(
-                _post_panel(
-                    sel_interaction.channel,
-                    "supply",
-                    _supply_panel_embed,
-                    SupplyPanelView(),
-                )
+                _safe_post_panel(sel_interaction.channel)
             )
 
         await interaction.response.send_message(
@@ -134,46 +259,143 @@ class SupplyDecideView(BaseView):
         super().__init__(timeout=None)
 
     async def _common(self, interaction):
-        if not await _staff_check(interaction):
-            return False
-
-        applicant_id, _, _ = _parse_footer(interaction.message)
-
-        if applicant_id is None:
+        if (
+            interaction.guild is None
+            or interaction.message is None
+        ):
             await interaction.response.send_message(
-                "Не удалось разобрать запрос.",
+                "Не удалось определить сервер или запрос.",
                 ephemeral=True,
             )
-            return False
+            return None
 
-        return True
+        try:
+            allowed = await _staff_check(interaction)
+        except Exception:
+            logger.exception(
+                "Ошибка проверки прав при обработке поставки"
+            )
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "Не удалось проверить права. Попробуй позже.",
+                    ephemeral=True,
+                )
+            return None
+
+        if not allowed:
+            return None
+
+        try:
+            applicant_id, request_type, _ = _parse_footer(
+                interaction.message
+            )
+        except Exception:
+            logger.exception(
+                "Не удалось разобрать запрос поставки %s",
+                interaction.message.id,
+            )
+            applicant_id = None
+            request_type = None
+
+        if applicant_id is None or request_type != "ПОСТАВКА":
+            await interaction.response.send_message(
+                "Не удалось определить заявителя или тип запроса.",
+                ephemeral=True,
+            )
+            return None
+
+        if applicant_id == interaction.user.id:
+            await interaction.response.send_message(
+                "Нельзя одобрять или отклонять собственный запрос.",
+                ephemeral=True,
+            )
+            return None
+
+        return applicant_id
+
+    async def _decide(self, interaction, emoji, result_text):
+        applicant_id = await self._common(interaction)
+
+        if applicant_id is None:
+            return
+
+        message = interaction.message
+        message_id = message.id
+
+        async with _get_decision_lock(message_id):
+            if _is_decided(message):
+                await interaction.response.send_message(
+                    "Этот запрос уже был обработан.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True)
+
+            try:
+                result = await _mark_decided(
+                    interaction,
+                    emoji,
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                logger.exception(
+                    "Не удалось отметить запрос поставки %s",
+                    message_id,
+                )
+                await interaction.followup.send(
+                    "Не удалось отметить запрос как обработанный. "
+                    "Проверь права бота.",
+                    ephemeral=True,
+                )
+                return
+            except Exception:
+                logger.exception(
+                    "Неожиданная ошибка при обработке поставки %s",
+                    message_id,
+                )
+                await interaction.followup.send(
+                    "Произошла ошибка при обработке запроса.",
+                    ephemeral=True,
+                )
+                return
+
+            if result is False:
+                await interaction.followup.send(
+                    "Не удалось завершить обработку запроса. "
+                    "Проверь сообщение и права бота.",
+                    ephemeral=True,
+                )
+                return
+
+            _decided_messages.add(message_id)
+
+            await interaction.followup.send(
+                result_text,
+                ephemeral=True,
+            )
 
     @discord.ui.button(
-        label="✅",
+        label="Одобрить",
         style=discord.ButtonStyle.success,
+        emoji="✅",
         custom_id="sup_approve",
     )
     async def approve(self, interaction, _):
-        if not await self._common(interaction):
-            return
-
-        await _mark_decided(interaction, "✅")
-        await interaction.response.send_message(
-            "Поставка одобрена.",
-            ephemeral=True,
+        await self._decide(
+            interaction,
+            "✅",
+            "Запрос на поставку одобрен.",
         )
 
     @discord.ui.button(
-        label="❌",
+        label="Отказать",
         style=discord.ButtonStyle.danger,
+        emoji="❌",
         custom_id="sup_deny",
     )
     async def deny(self, interaction, _):
-        if not await self._common(interaction):
-            return
-
-        await _mark_decided(interaction, "❌")
-        await interaction.response.send_message(
-            "Поставка отклонена.",
-            ephemeral=True,
+        await self._decide(
+            interaction,
+            "❌",
+            "Запрос на поставку отклонён.",
         )

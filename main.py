@@ -1,14 +1,25 @@
+
 # -*- coding: utf-8 -*-
-# pip install -U discord.py
+# pip install -U discord.py python-dotenv
+
+import os
+import re
+import time
+import asyncio
+import logging
+from datetime import datetime, timezone, timedelta
 
 import discord
-import os
-import time
+from discord import app_commands
+from discord.ext import commands, tasks
+from dotenv import load_dotenv
+
 from utils import storage
 from utils import logger as logger_module
 from utils import helpers
+
 from cogs.base import BaseView
-from cogs import applications
+from cogs import applications, approvals, personnel, supply, vacation, dismissal, warehouse
 
 from cogs.applications import (
     ApplicantModal,
@@ -17,25 +28,19 @@ from cogs.applications import (
     SupplyModal,
     GovModal,
 )
-from cogs import approvals
 from cogs.approvals import ApproveView
-from cogs import personnel
 from cogs.personnel import PersonalCaseView
-from cogs import supply
 from cogs.supply import SupplyPanelView, SupplyDecideView
-from cogs import vacation
 from cogs.vacation import (
     VacationModal,
     VacationPanelView,
     VacationDecideView,
 )
-from cogs import dismissal
 from cogs.dismissal import (
     DismissalModal,
     DismissalPanelView,
     DismissalDecideView,
 )
-from cogs import warehouse
 from cogs.warehouse import (
     WarehouseModal1,
     WarehouseStep2View,
@@ -43,16 +48,12 @@ from cogs.warehouse import (
     WarehousePanelView,
     WarehouseDecideView,
 )
-from dotenv import load_dotenv
-from discord import app_commands, ui
-from discord.ext import commands, tasks
-import json, os, re, asyncio
-import logging
-from logging.handlers import RotatingFileHandler
-from pathlib import Path
-from datetime import datetime, timezone, timedelta
 
-# ==================== НАСТРОЙКИ ====================
+
+# ============================================================
+# НАСТРОЙКИ
+# ============================================================
+
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
@@ -67,37 +68,138 @@ if not GUILD_ID_RAW.isdigit():
 
 GUILD_ID = int(GUILD_ID_RAW)
 
-STAFF_ROLE = "Штаб бригады"  # кто одобряет заявки (ищется по части названия)
 MSK = timezone(timedelta(hours=3))
 
-RANKS = [
-    "Генерал армии", "Генерал-полковник", "Генерал-лейтенант", "Генерал-майор",
-    "Полковник", "Подполковник", "Майор", "Капитан", "Старший лейтенант",
-    "Лейтенант", "Младший лейтенант", "Старший прапорщик", "Прапорщик",
-    "Старшина", "Старший сержант", "Сержант", "Младший сержант",
-    "Ефрейтор", "Рядовой",
-]
+logger = logger_module.setup_logger()
+storage.configure_storage(DATA_FILE, logger)
 
-# Звания, при увольнении с которых человек попадает в ЧС
-BLACKLIST_RANKS = ("Рядовой", "Ефрейтор", "Младший сержант")
+data = storage.load_data()
+data.setdefault("statics", {})
+data.setdefault("panels", {})
+data.setdefault("join_dates", {})
+data.setdefault("blacklist", {})
+
+STAFF_ROLE = "Штаб бригады"
+
+BLACKLIST_RANKS = (
+    "Рядовой",
+    "Ефрейтор",
+    "Младший сержант",
+)
 BLACKLIST_DURATION_DAYS = 14
 
-UNITS = {
-    "военная полиция":                      "ВП",
-    "отдел кадров":                         "ОК",
-    "батальон специального назначения ссо": "ССО",
-    "батальон снабжения":                   "ОБС",
-    "учебный батальон":                     "УБ",
-    "медицинская":                          "МС",
-    "академия":                             "А",
-    "курсант укмб":                         "УКМБ",
-    "временно без подразделения":           "ВБП",
+
+# ============================================================
+# ID РОЛЕЙ
+# ============================================================
+
+ROLE_IDS = {
+    "штаб бригады": 1579965755875790962,
+
+    "военная полиция": 1579965779955417149,
+    "отдел кадров": 1579965782119416049,
+    "батальон специального назначения ссо": 1579965783411396671,
+    "отдельный батальон снабжения": 1579965784724087005,
+    "учебный батальон": 1579965785814736936,
+    "медицинская служба": 1579965786792001610,
+    "академия уб": 1579965789375827999,
+    "курсант укмб": 1579965790139056153,
+
+    "дисциплинарные взыскания": 1579965759399010314,
+    "военнослужащий": 1579965803493728410,
+    "должность": 1579965806119485702,
+    "гости": 1579965854567899177,
+    "доступ к поставкам": 1579965857780604969,
+    "государственный сотрудник": 1579965887455166474,
+    "руководитель структуры": 1579965886113255525,
+
+    "подразделение": 1579965775924695160,
+    "звание": 1579965889476960307,
 }
 
-# ==================== БОТ ====================
+
+# ============================================================
+# ID ЗВАНИЙ
+# Порядок: от старшего к младшему.
+# ============================================================
+
+RANK_IDS = {
+    "Генерал армии": 1579965891788148926,
+    "Генерал-полковник": 1579965893570723911,
+    "Генерал-лейтенант": 1579965895856488589,
+    "Генерал-майор": 1579965898448699463,
+    "Полковник": 1579965900243869826,
+    "Подполковник": 1579965903162843296,
+    "Майор": 1579965905079763095,
+    "Капитан": 1579965906493378760,
+    "Старший лейтенант": 1579965907894141090,
+    "Лейтенант": 1579965909684986047,
+    "Младший лейтенант": 1579965910784016527,
+    "Старший прапорщик": 1579965913078304960,
+    "Прапорщик": 1579965914957226175,
+    "Старшина": 1579967749529018478,
+    "Старший сержант": 1579970487390576730,
+    "Сержант": 1579970644668579880,
+    "Младший сержант": 1579970717246689291,
+    "Ефрейтор": 1579970723542335588,
+    "Рядовой": 1579970726499328061,
+}
+
+RANKS = list(RANK_IDS.keys())
+
+
+# ============================================================
+# ПОДРАЗДЕЛЕНИЯ
+# Старые ключи оставлены для совместимости с cogs.
+# ============================================================
+
+UNITS = {
+    "военная полиция": "ВП",
+    "отдел кадров": "ОК",
+    "батальон специального назначения ссо": "ССО",
+    "батальон снабжения": "ОБС",
+    "учебный батальон": "УБ",
+    "медицинская": "МС",
+    "академия": "А",
+    "курсант укмб": "УКМБ",
+    "временно без подразделения": "ВБП",
+}
+
+UNIT_ROLE_ALIASES = {
+    "военная полиция": "военная полиция",
+    "отдел кадров": "отдел кадров",
+    "батальон специального назначения ссо":
+        "батальон специального назначения ссо",
+    "батальон снабжения": "отдельный батальон снабжения",
+    "отдельный батальон снабжения": "отдельный батальон снабжения",
+    "учебный батальон": "учебный батальон",
+    "медицинская": "медицинская служба",
+    "медицинская служба": "медицинская служба",
+    "академия": "академия уб",
+    "академия уб": "академия уб",
+    "курсант укмб": "курсант укмб",
+}
+
+
+# ============================================================
+# ID КАНАЛОВ
+# ============================================================
+
+CHANNEL_IDS = {
+    "кадровый аудит": 1579974520624906291,
+    "черный список": 1579974540413370478,
+    "аудит склада": 1579974550181912659,
+}
+
+
+# ============================================================
+# БОТ
+# ============================================================
+
 intents = discord.Intents.default()
 intents.members = True
-intents.message_content = True
+intents.message_content = False
+
 
 class VsrfBot(commands.Bot):
     async def setup_hook(self):
@@ -118,63 +220,24 @@ class VsrfBot(commands.Bot):
 
         logger.info(
             "Команды сервера синхронизированы: %s",
-            [command.name for command in synced]
+            [command.name for command in synced],
         )
 
 
-bot = VsrfBot(command_prefix="!", intents=intents)
+bot = VsrfBot(
+    command_prefix=commands.when_mentioned,
+    intents=intents,
+)
 
 
-# ==================== ЗАЩИТА КОМАНД ОТ СПАМА ====================
-
-COMMAND_COOLDOWN = 5
-
-command_cooldowns = {}
-
-@bot.check
-async def global_command_cooldown(ctx):
-    user_id = ctx.author.id
-    now = time.monotonic()
-
-    last_command = command_cooldowns.get(user_id, 0)
-    remaining = COMMAND_COOLDOWN - (now - last_command)
-
-    if remaining > 0:
-        raise commands.CommandOnCooldown(
-            commands.Cooldown(1, COMMAND_COOLDOWN),
-            remaining
-        )
-
-    command_cooldowns[user_id] = now
-    return True
-
-
-# ==================== ЗАЩИТА ОТ ПАДЕНИЙ И СПАМА ====================
-
-
-# Интервал между повторными нажатиями одной кнопки
-BUTTON_COOLDOWN = 3
-
-# Время последнего нажатия: пользователь + кнопка
-button_cooldowns = {}
-
-@bot.tree.error
-async def on_app_command_error(interaction, error):
-    if isinstance(error, discord.NotFound) and getattr(error, "code", None) == 10062:
-        return
-
-    logger.exception("Ошибка в команде")
+# ============================================================
+# ДАННЫЕ
+# ============================================================
 
 def save_data(d):
     storage.save_data(d)
 
-logger = logger_module.setup_logger()
 
-storage.configure_storage(DATA_FILE, logger)
-data = storage.load_data()
-data.setdefault("statics", {})
-data.setdefault("panels", {})
-data.setdefault("join_dates", {})
 def get_saved_name(user_id: int):
     return helpers.get_saved_name(data, user_id)
 
@@ -182,98 +245,101 @@ def get_saved_name(user_id: int):
 def get_static(user_id: int):
     return helpers.get_static(data, user_id)
 
-# временное хранилище для склада (часть 1 → часть 2)
+
+# Временное хранилище склада: шаг 1 -> шаг 2.
 wh_temp = {}
 
 
-# ==================== ХЕЛПЕРЫ ====================
+# ============================================================
+# ХЕЛПЕРЫ
+# ============================================================
+
 def clean(s: str) -> str:
-    """Нормализация для поиска по примерному названию."""
-    s = s.lower().replace("ё", "е")
+    s = str(s).lower().replace("ё", "е")
     s = re.sub(r"[^a-zа-я0-9 ]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
+
 def find_role(guild, *keywords):
-    """Сначала точное совпадение по нормализованному названию,
-    потом подстрока (самая короткая роль, чтобы «Сержант» не цеплял «Младшего»)."""
-    for kw in keywords:
-        cw = clean(kw)
-        for r in guild.roles:
-            if not r.managed and clean(r.name) == cw:
-                return r
-    for kw in keywords:
-        cw = clean(kw)
-        best = None
-        for r in guild.roles:
-            if r.managed:
-                continue
-            if cw in clean(r.name):
-                if best is None or len(r.name) < len(best.name):
-                    best = r
-        if best:
-            return best
+    """
+    Ищет роли только по известным ID.
+    Для неизвестных ролей допускается только точное совпадение названия.
+    Поиск по подстроке отключён, чтобы не выдать чужую роль.
+    """
+    if guild is None:
+        return None
+
+    for keyword in keywords:
+        key = clean(keyword)
+
+        # Сначала звания.
+        for rank_name, role_id in RANK_IDS.items():
+            if clean(rank_name) == key:
+                role = guild.get_role(role_id)
+                if role is not None:
+                    return role
+
+        # Затем известные организационные роли.
+        role_id = ROLE_IDS.get(key)
+
+        if role_id is None:
+            role_key = UNIT_ROLE_ALIASES.get(key)
+            if role_key:
+                role_id = ROLE_IDS.get(role_key)
+
+        if role_id is not None:
+            role = guild.get_role(role_id)
+            if role is not None:
+                return role
+
+        # Для неописанных ролей — только точное название.
+        for role in guild.roles:
+            if not role.managed and clean(role.name) == key:
+                return role
+
     return None
+
 
 def find_channel(guild, *keywords):
-    for kw in keywords:
-        cw = clean(kw)
-        for ch in guild.text_channels:
-            if clean(ch.name) == cw:
-                return ch
-    for kw in keywords:
-        cw = clean(kw)
-        best = None
-        for ch in guild.text_channels:
-            if cw in clean(ch.name):
-                if best is None or len(ch.name) < len(best.name):
-                    best = ch
-        if best:
-            return best
+    """
+    Известные служебные каналы ищутся по ID.
+    Для остальных каналов используется только точное название.
+    """
+    if guild is None:
+        return None
+
+    for keyword in keywords:
+        key = clean(keyword)
+
+        channel_id = CHANNEL_IDS.get(key)
+        if channel_id is not None:
+            channel = guild.get_channel(channel_id)
+            if channel is not None:
+                return channel
+
+        for channel in guild.text_channels:
+            if clean(channel.name) == key:
+                return channel
+
     return None
 
+
 def has_staff(interaction) -> bool:
-    return find_role(interaction.guild, STAFF_ROLE) in interaction.user.roles
+    if interaction.guild is None:
+        return False
+
+    role = interaction.guild.get_role(ROLE_IDS["штаб бригады"])
+
+    if role is None:
+        logger.error("Не найдена роль штаба с ID из конфигурации.")
+        return False
+
+    return role in interaction.user.roles
+
 
 def now_date():
     return datetime.now(MSK).strftime("%d.%m.%Y")
 
-# ==================== ЧЁРНЫЙ СПИСОК ====================
-
-def add_to_blacklist(user_id: int):
-    """Сохраняет дату окончания ЧС на 14 дней."""
-    expires_at = datetime.now(timezone.utc) + timedelta(
-        days=BLACKLIST_DURATION_DAYS
-    )
-
-    data.setdefault("blacklist", {})
-    data["blacklist"][str(user_id)] = {
-        "expires_at": expires_at.isoformat()
-    }
-
-    save_data(data)
-
-
-def remove_from_blacklist(user_id: int):
-    """Удаляет пользователя из ЧС."""
-    data.setdefault("blacklist", {})
-    data["blacklist"].pop(str(user_id), None)
-    save_data(data)
-
-
-def is_blacklisted(user_id: int) -> bool:
-    """Проверяет, действует ли ЧС."""
-    entry = data.setdefault("blacklist", {}).get(str(user_id))
-
-    if not entry:
-        return False
-
-    expires_at = datetime.fromisoformat(entry["expires_at"])
-
-    if datetime.now(timezone.utc) >= expires_at:
-        remove_from_blacklist(user_id)
-        return False
-
-    return True
 
 def get_field(embed, name):
     for field in embed.fields:
@@ -287,17 +353,74 @@ def get_org(user_id):
     return entry.get("org", "—")
 
 
+# ============================================================
+# ЧЁРНЫЙ СПИСОК
+# ============================================================
+
+def add_to_blacklist(user_id: int):
+    expires_at = datetime.now(timezone.utc) + timedelta(
+        days=BLACKLIST_DURATION_DAYS
+    )
+
+    data.setdefault("blacklist", {})
+    data["blacklist"][str(user_id)] = {
+        "expires_at": expires_at.isoformat(),
+    }
+
+    save_data(data)
+
+
+def remove_from_blacklist(user_id: int):
+    data.setdefault("blacklist", {})
+    data["blacklist"].pop(str(user_id), None)
+    save_data(data)
+
+
+def is_blacklisted(user_id: int) -> bool:
+    entry = data.setdefault("blacklist", {}).get(str(user_id))
+
+    if not entry:
+        return False
+
+    try:
+        expires_at = datetime.fromisoformat(entry["expires_at"])
+
+        # Старые записи без часового пояса считаем UTC.
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+        if datetime.now(timezone.utc) >= expires_at:
+            remove_from_blacklist(user_id)
+            return False
+
+        return True
+
+    except (ValueError, KeyError, TypeError):
+        logger.warning(
+            "Некорректная запись ЧС пользователя %s",
+            user_id,
+        )
+        return True
+
+
+# ============================================================
+# ЗВАНИЯ И ПОДРАЗДЕЛЕНИЯ
+# ============================================================
+
 def is_rank_role(role):
-    return role.name in RANKS
+    return any(
+        role.id == role_id
+        for role_id in RANK_IDS.values()
+    )
 
 
 def current_rank_idx(member):
-    for index, rank_name in enumerate(RANKS):
-        if any(
-            role.name == rank_name
-            for role in member.roles
-        ):
+    member_role_ids = {role.id for role in member.roles}
+
+    for index, role_id in enumerate(RANK_IDS.values()):
+        if role_id in member_role_ids:
             return index
+
     return len(RANKS)
 
 
@@ -307,50 +430,144 @@ def current_rank(member):
 
 
 def current_unit_role(member):
+    member_role_ids = {role.id for role in member.roles}
+
     for unit_name in UNITS:
-        role = find_role(member.guild, unit_name)
-        if role and role in member.roles:
+        role_key = UNIT_ROLE_ALIASES.get(unit_name, unit_name)
+        role_id = ROLE_IDS.get(role_key)
+
+        if role_id and role_id in member_role_ids:
             return unit_name
+
     return None
 
-# ==================== БЫСТРЫЙ ПАКЕТНЫЙ РЕДАКТОР ====================
-async def batch_edit(member, add=None, remove=None, nick=None, reason=""):
-    """Роли и ник меняются ОДНИМ запросом к Discord вместо нескольких.
-    Возвращает True, если всё прошло, False — если что-то не хватило прав."""
-    add = [r for r in (add or []) if r]
-    remove = [r for r in (remove or []) if r]
+
+# ============================================================
+# ПАКЕТНОЕ ИЗМЕНЕНИЕ РОЛЕЙ И НИКА
+# ============================================================
+
+
+async def batch_edit(
+    member,
+    add=None,
+    remove=None,
+    nick=None,
+    reason="",
+):
+    """
+    Меняет роли и/или ник участника.
+    Возвращает True только при успешном выполнении
+    всех запрошенных изменений.
+    """
+
+    add = [role for role in (add or []) if role is not None]
+    remove = [role for role in (remove or []) if role is not None]
+
+    if nick is not None:
+        nick = str(nick).strip()[:32]
+
     if not add and not remove and nick is None:
         return True
-    roles = [r for r in member.roles if r not in remove]
-    for r in add:
-        if r not in roles:
-            roles.append(r)
-    payload = {"reason": reason, "roles": roles}
+
+    roles = [
+        role
+        for role in member.roles
+        if role not in remove
+    ]
+
+    for role in add:
+        if role not in roles:
+            roles.append(role)
+
+    edit_kwargs = {
+        "reason": reason,
+    }
+
+    if add or remove:
+        edit_kwargs["roles"] = roles
+
     if nick is not None:
-        payload["nick"] = nick
+        edit_kwargs["nick"] = nick
+
     try:
-        await member.edit(**payload)
+        await member.edit(**edit_kwargs)
         return True
-    except discord.Forbidden:
-        ok_roles = True
+
+    except discord.HTTPException as error:
+        logger.warning(
+            "Пакетное изменение участника %s не выполнено: %s. "
+            "Пробуем отдельные операции.",
+            member.id,
+            error,
+        )
+
+    roles_ok = True
+    nick_ok = True
+
+    if add or remove:
         try:
-            await member.edit(reason=reason, roles=roles)
-        except (discord.Forbidden, discord.HTTPException):
-            ok_roles = False
-        if nick is not None:
-            try:
-                await member.edit(reason=reason, nick=nick)
-            except (discord.Forbidden, discord.HTTPException):
-                pass
-        return ok_roles
+            await member.edit(
+                roles=roles,
+                reason=reason,
+            )
+        except discord.HTTPException as error:
+            roles_ok = False
+            logger.error(
+                "Не удалось изменить роли участника %s: %s",
+                member.id,
+                error,
+            )
+
+    if nick is not None:
+        try:
+            await member.edit(
+                nick=nick,
+                reason=reason,
+            )
+        except discord.HTTPException as error:
+            nick_ok = False
+            logger.error(
+                "Не удалось изменить ник участника %s: %s",
+                member.id,
+                error,
+            )
+
+    return roles_ok and nick_ok
+
 
 async def set_rank(member, rank_name, reason):
-    """Заменяет старую роль-звание на новую одним запросом."""
-    new_role = find_role(member.guild, rank_name)
+    new_role_id = RANK_IDS.get(rank_name)
+
+    if new_role_id is None:
+        raise RuntimeError(
+            f"Неизвестное звание: {rank_name}"
+        )
+
+    new_role = member.guild.get_role(new_role_id)
+
     if new_role is None:
-        raise RuntimeError(f"Роль звания «{rank_name}» не найдена на сервере")
-    old = [r for r in member.roles if not r.managed and is_rank_role(r) and r != new_role]
-    await batch_edit(member, add=[new_role], remove=old, reason=reason)
+        raise RuntimeError(
+            f"Роль звания «{rank_name}» не найдена на сервере."
+        )
+
+    old_roles = [
+        role
+        for role in member.roles
+        if is_rank_role(role) and role != new_role
+    ]
+
+    success = await batch_edit(
+        member,
+        add=[new_role],
+        remove=old_roles,
+        reason=reason,
+    )
+
+    if not success:
+        raise RuntimeError(
+            f"Discord не смог изменить звание участника {member.id}."
+        )
+
 
 def clean_name(member):
     name = member.nick or member.name
@@ -367,217 +584,519 @@ def unit_nick(member, unit_key):
     if prefix == "ССО":
         return "ССО"
 
-    return f"{prefix} | {clean_name(member)}"
+    return f"{prefix} | {clean_name(member)}"[:32]
+
 
 async def staff_check(interaction) -> bool:
     if not has_staff(interaction):
-        await interaction.response.send_message("Доступно только Штабу бригады.", ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                "Доступно только Штабу бригады.",
+                ephemeral=True,
+            )
         return False
+
     return True
 
-# ==================== ПАНЕЛИ (УПРАВЛЕНИЕ) ====================
+
+# ============================================================
+# ПАНЕЛИ
+# ============================================================
+
+_panel_lock = asyncio.Lock()
+
+
 async def post_panel(channel, key, embed, view):
-    """Панель всегда внизу. Пересоздаём только если панель уже не последнее
-    сообщение в канале — это бережёт лимиты и снижает задержки."""
-    pid = data["panels"].get(key)
-    if pid and str(channel.last_message_id) == str(pid):
-        return  # панель уже последняя — ничего не делаем
-    if pid:
-        try:
-            old = await channel.fetch_message(pid)
-            await old.delete()
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            pass
-    msg = await channel.send(embed=embed, view=view)
-    data["panels"][key] = msg.id
-    save_data(data)
+    async with _panel_lock:
+        pid = data["panels"].get(key)
+
+        if pid and str(channel.last_message_id) == str(pid):
+            return
+
+        if pid:
+            try:
+                old = await channel.fetch_message(pid)
+                await old.delete()
+            except (
+                discord.NotFound,
+                discord.Forbidden,
+                discord.HTTPException,
+            ):
+                pass
+
+        message = await channel.send(
+            embed=embed,
+            view=view,
+        )
+
+        data["panels"][key] = message.id
+        save_data(data)
+
 
 PANEL_EMBED = discord.Embed(
     title="📋 ПОЛУЧЕНИЕ РОЛИ",
     description="Выбери нужную кнопку ниже и заполни форму заявки.",
     color=discord.Color.gold(),
 )
+
 SUPPLY_PANEL_EMBED = discord.Embed(
     title="📦 ЗАПРОС ПОСТАВКИ",
     description="Нажми кнопку ниже, чтобы запросить поставку (ОБ-7 / РЛС / ВС).",
     color=discord.Color.green(),
 )
+
 VACATION_PANEL_EMBED = discord.Embed(
     title="🏖 ООС — ОТПУСК",
     description="Нажми кнопку ниже, чтобы подать запрос на отпуск.",
     color=discord.Color.gold(),
 )
+
 DISMISSAL_PANEL_EMBED = discord.Embed(
     title="🚪 РАПОРТА — УВОЛЬНЕНИЕ",
     description="Нажми кнопку ниже, чтобы подать рапорт на увольнение.",
     color=discord.Color.red(),
 )
+
 WAREHOUSE_PANEL_EMBED = discord.Embed(
     title="🪓 ЗАПРОС СКЛАДА",
     description="Нажми кнопку ниже, чтобы запросить выдачу со склада (2 шага).",
     color=discord.Color.orange(),
 )
 
+
 class PanelView(BaseView):
     def __init__(self):
         super().__init__(timeout=None)
 
     async def _open_modal(self, interaction, modal):
-        saved = data["statics"].get(str(interaction.user.id), {})
+        saved = data["statics"].get(
+            str(interaction.user.id),
+            {},
+        )
+
         if hasattr(modal, "prefill"):
             modal.prefill(saved)
+
         await interaction.response.send_modal(modal)
 
-    @discord.ui.button(label="ВС РФ", style=discord.ButtonStyle.primary, custom_id="panel_vsrf")
+    @discord.ui.button(
+        label="ВС РФ",
+        style=discord.ButtonStyle.primary,
+        custom_id="panel_vsrf",
+    )
     async def vsrf(self, interaction, _):
+        if is_blacklisted(interaction.user.id):
+            await interaction.response.send_message(
+                "Ты находишься в чёрном списке и не можешь подать заявку.",
+                ephemeral=True,
+            )
+            return
+
         await self._open_modal(interaction, VSRFModal())
 
-    @discord.ui.button(label="УКМБ", style=discord.ButtonStyle.primary, custom_id="panel_ukmb")
+    @discord.ui.button(
+        label="УКМБ",
+        style=discord.ButtonStyle.primary,
+        custom_id="panel_ukmb",
+    )
     async def ukmb(self, interaction, _):
+        if is_blacklisted(interaction.user.id):
+            await interaction.response.send_message(
+                "Ты находишься в чёрном списке и не можешь подать заявку.",
+                ephemeral=True,
+            )
+            return
+
         await self._open_modal(interaction, UKMBModal())
 
-    @discord.ui.button(label="Доступ к поставкам", style=discord.ButtonStyle.success, custom_id="panel_supply")
+    @discord.ui.button(
+        label="Доступ к поставкам",
+        style=discord.ButtonStyle.success,
+        custom_id="panel_supply",
+    )
     async def supply(self, interaction, _):
         await self._open_modal(interaction, SupplyModal())
 
-    @discord.ui.button(label="Гос. сотрудник", style=discord.ButtonStyle.secondary, custom_id="panel_gov")
+    @discord.ui.button(
+        label="Гос. сотрудник",
+        style=discord.ButtonStyle.secondary,
+        custom_id="panel_gov",
+    )
     async def gov(self, interaction, _):
         await self._open_modal(interaction, GovModal())
 
 
+# ============================================================
+# КАДРОВЫЙ АУДИТ
+# ============================================================
 
-# ==================== КАДРОВЫЙ АУДИТ (КАРТОЧКИ) ====================
-def _audit_embed(kind: str, actor, target, description: str, static: str,
-                 reason: str, extra_fields=None) -> discord.Embed:
+def _audit_embed(
+    kind: str,
+    actor,
+    target,
+    description: str,
+    static: str,
+    reason: str,
+    extra_fields=None,
+) -> discord.Embed:
+
     styles = {
         "ТРУДОУСТРОЙСТВО": discord.Color.green(),
-        "ПОВЫШЕНИЕ":       discord.Color.gold(),
-        "ПОНИЖЕНИЕ":       discord.Color.orange(),
-        "УВОЛЬНЕНИЕ":      discord.Color.red(),
-        "ПОДРАЗДЕЛЕНИЕ":   discord.Color.blurple(),
+        "ПОВЫШЕНИЕ": discord.Color.gold(),
+        "ПОНИЖЕНИЕ": discord.Color.orange(),
+        "УВОЛЬНЕНИЕ": discord.Color.red(),
+        "ПОДРАЗДЕЛЕНИЕ": discord.Color.blurple(),
     }
+
     icons = {
         "ТРУДОУСТРОЙСТВО": "📋",
-        "ПОВЫШЕНИЕ":       "⬆️",
-        "ПОНИЖЕНИЕ":       "⬇️",
-        "УВОЛЬНЕНИЕ":      "🚪",
-        "ПОДРАЗДЕЛЕНИЕ":   "🛡️",
+        "ПОВЫШЕНИЕ": "⬆️",
+        "ПОНИЖЕНИЕ": "⬇️",
+        "УВОЛЬНЕНИЕ": "🚪",
+        "ПОДРАЗДЕЛЕНИЕ": "🛡️",
     }
-    emb = discord.Embed(
+
+    embed = discord.Embed(
         title=f"{icons.get(kind, '📝')} {kind}",
         description=description,
         color=styles.get(kind, discord.Color.greyple()),
         timestamp=datetime.now(MSK),
     )
-    emb.set_author(name=actor.display_name, icon_url=actor.display_avatar.url)
-    emb.set_thumbnail(url=target.display_avatar.url)
-    emb.add_field(name="Статик", value=static, inline=True)
-    emb.add_field(name="Дата", value=now_date(), inline=True)
-    emb.add_field(name="Причина", value=reason, inline=False)
-    for name, value in (extra_fields or []):
-        emb.add_field(name=name, value=value, inline=False)
-    emb.set_footer(text="Кадровый аудит • ВС РФ")
-    return emb
 
-async def audit_send(guild, kind, actor, target, description, static, reason,
-                     extra_fields=None):
-    ch = find_channel(guild, "кадровый аудит")
-    if ch:
-        await ch.send(f"{actor.mention} ➜ {target.mention}",
-                      embed=_audit_embed(kind, actor, target, description,
-                                         static, reason, extra_fields))
+    embed.set_author(
+        name=actor.display_name,
+        icon_url=actor.display_avatar.url,
+    )
+
+    embed.set_thumbnail(
+        url=target.display_avatar.url,
+    )
+
+    embed.add_field(
+        name="Статик",
+        value=str(static)[:1024],
+        inline=True,
+    )
+
+    embed.add_field(
+        name="Дата",
+        value=now_date(),
+        inline=True,
+    )
+
+    embed.add_field(
+        name="Причина",
+        value=str(reason)[:1024],
+        inline=False,
+    )
+
+    for name, value in (extra_fields or []):
+        embed.add_field(
+            name=str(name)[:256],
+            value=str(value)[:1024],
+            inline=False,
+        )
+
+    embed.set_footer(text="Кадровый аудит • ВС РФ")
+    return embed
+
+
+async def audit_send(
+    guild,
+    kind,
+    actor,
+    target,
+    description,
+    static,
+    reason,
+    extra_fields=None,
+):
+    channel = find_channel(guild, "кадровый аудит")
+
+    if channel is None:
+        logger.error(
+            "Не найден канал кадрового аудита. Запись не отправлена."
+        )
+        return False
+
+    await channel.send(
+        f"{actor.mention} ➜ {target.mention}",
+        embed=_audit_embed(
+            kind,
+            actor,
+            target,
+            description,
+            static,
+            reason,
+            extra_fields,
+        ),
+    )
+
+    return True
+
 
 async def blacklist_send(guild, name, static):
-    ch = find_channel(guild, "черный список")
-    if ch:
-        emb = discord.Embed(
-            title="⛔ ЧЁРНЫЙ СПИСОК",
-            description=f"**{name}**, статик `{static}`, занесён в черный список "
-                        f"на 14 дней за непрохождение академии.",
-            color=discord.Color.dark_red(),
-            timestamp=datetime.now(MSK),
-        )
-        emb.set_footer(text="Кадровый аудит • ВС РФ")
-        await ch.send(embed=emb)
+    channel = find_channel(guild, "черный список")
 
-# ==================== ОБЩЕЕ ДЛЯ ЗАПРОСОВ ====================
+    if channel is None:
+        logger.error(
+            "Не найден канал чёрного списка. Запись не отправлена."
+        )
+        return False
+
+    embed = discord.Embed(
+        title="⛔ ЧЁРНЫЙ СПИСОК",
+        description=(
+            f"**{name}**, статик `{static}`, занесён в чёрный список "
+            f"на 14 дней за непрохождение академии."
+        ),
+        color=discord.Color.dark_red(),
+        timestamp=datetime.now(MSK),
+    )
+
+    embed.set_footer(text="Кадровый аудит • ВС РФ")
+    await channel.send(embed=embed)
+
+    return True
+
+
+# ============================================================
+# ОБЩЕЕ ДЛЯ ЗАПРОСОВ
+# ============================================================
+
 def parse_footer(message):
-    emb = message.embeds[0] if message.embeds else None
-    if not emb or not emb.footer.text:
+    embed = message.embeds[0] if message.embeds else None
+
+    if not embed or not embed.footer.text:
         return None, None, None
-    m = re.search(r"ID заявителя: (\d+) • Тип: (.+)", emb.footer.text)
-    if not m:
+
+    match = re.search(
+        r"ID заявителя: (\d+) • Тип: (.+)",
+        embed.footer.text,
+    )
+
+    if not match:
         return None, None, None
-    return int(m.group(1)), m.group(2), emb
+
+    return int(match.group(1)), match.group(2), embed
+
+
+_decision_locks = {}
+
 
 async def mark_decided(interaction, mark):
-    """Помечает запрос: добавляет «Рассмотрел», ставит реакцию, убирает кнопки."""
-    msg = interaction.message
-    if not msg.embeds:
-        await msg.edit(view=None)
-        return
-    emb = msg.embeds[0]
-    emb.description = (emb.description or "") + f"\n\nРассмотрел - {interaction.user.mention}"
-    await msg.edit(embed=emb, view=None)
-    asyncio.create_task(msg.add_reaction(mark))
+    """
+    Удаляет кнопки после рассмотрения.
+    Блокировка защищает от одновременного повторного редактирования
+    одного сообщения в рамках текущего процесса бота.
+    """
+    message = interaction.message
+
+    if message is None:
+        return False
+
+    lock = _decision_locks.setdefault(
+        message.id,
+        asyncio.Lock(),
+    )
+
+    async with lock:
+        try:
+            current = await message.channel.fetch_message(message.id)
+        except discord.HTTPException:
+            logger.exception(
+                "Не удалось получить сообщение заявки %s",
+                message.id,
+            )
+            return False
+
+        if not current.embeds:
+            await current.edit(view=None)
+            return True
+
+        embed = current.embeds[0]
+        description = embed.description or ""
+
+        if "Рассмотрел -" in description:
+            return False
+
+        embed.description = (
+            description
+            + f"\n\nРассмотрел - {interaction.user.mention}"
+        )
+
+        try:
+            await current.edit(
+                embed=embed,
+                view=None,
+            )
+            await current.add_reaction(mark)
+            return True
+
+        except discord.HTTPException:
+            logger.exception(
+                "Не удалось отметить заявку %s как рассмотренную",
+                message.id,
+            )
+            return False
 
 
-# ==================== КОМАНДЫ ====================
+# ============================================================
+# КОМАНДЫ
+# ============================================================
+
 @bot.tree.context_menu(
     name="Личное дело",
-    guild=discord.Object(id=GUILD_ID)
+    guild=discord.Object(id=GUILD_ID),
 )
 async def personal_case(
     interaction: discord.Interaction,
-    member: discord.Member
+    member: discord.Member,
 ):
-    await personnel.personal_case_impl(interaction, member)
-@bot.tree.command(name="панель", description="Отправить панель получения роли")
+    await personnel.personal_case_impl(
+        interaction,
+        member,
+    )
+
+
+@bot.tree.command(
+    name="панель",
+    description="Отправить панель получения роли",
+)
 @app_commands.checks.has_permissions(administrator=True)
 @app_commands.checks.cooldown(1, 5.0)
 async def send_panel(interaction: discord.Interaction):
-    await interaction.response.send_message(
-        "Панель отправлена.",
-        ephemeral=True
-    )
+    await interaction.response.defer(ephemeral=True)
+
     await post_panel(
         interaction.channel,
         "roles",
         PANEL_EMBED,
-        PanelView()
+        PanelView(),
+    )
+
+    await interaction.followup.send(
+        "Панель отправлена.",
+        ephemeral=True,
     )
 
 
 @send_panel.error
 async def send_panel_error(
     interaction: discord.Interaction,
-    error: app_commands.AppCommandError
+    error: app_commands.AppCommandError,
 ):
     if isinstance(error, app_commands.CommandOnCooldown):
-        message = f"Не так быстро! Попробуй снова через {error.retry_after:.1f} сек."
+        message = (
+            "Не так быстро! Попробуй снова через "
+            f"{error.retry_after:.1f} сек."
+        )
+
     elif isinstance(error, app_commands.MissingPermissions):
         message = "У тебя нет прав администратора для этой команды."
+
     else:
-        logger.exception("Ошибка команды /панель")
+        original = getattr(error, "original", error)
+        logger.error(
+            "Ошибка команды /панель",
+            exc_info=(
+                type(original),
+                original,
+                original.__traceback__,
+            ),
+        )
         message = "Произошла ошибка при выполнении команды."
 
     if interaction.response.is_done():
-        await interaction.followup.send(message, ephemeral=True)
+        await interaction.followup.send(
+            message,
+            ephemeral=True,
+        )
     else:
-        await interaction.response.send_message(message, ephemeral=True)
+        await interaction.response.send_message(
+            message,
+            ephemeral=True,
+        )
 
-# ==================== СТАРТ ====================
+
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction,
+    error: app_commands.AppCommandError,
+):
+    original = getattr(error, "original", error)
+
+    if isinstance(original, discord.NotFound):
+        if getattr(original, "code", None) == 10062:
+            return
+
+    logger.error(
+        "Ошибка application command",
+        exc_info=(
+            type(original),
+            original,
+            original.__traceback__,
+        ),
+    )
+
+    message = "Произошла ошибка при выполнении команды."
+
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(
+                message,
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                message,
+                ephemeral=True,
+            )
+    except discord.HTTPException:
+        pass
+
+
+# ============================================================
+# ПАНЕЛИ ПРИ ЗАПУСКЕ
+# ============================================================
+
 PANEL_DEFS = [
-    ("roles",     ("получение роли", "получение", "роли"),   PANEL_EMBED,          PanelView),
-    ("supply",    ("запросы поставок", "поставок"),          SUPPLY_PANEL_EMBED,   SupplyPanelView),
-    ("vacation",  ("оос отпуск", "отпуск"),                  VACATION_PANEL_EMBED, VacationPanelView),
-    ("dismissal", ("рапорта увольнение", "увольнение"),      DISMISSAL_PANEL_EMBED, DismissalPanelView),
-    ("warehouse", ("запрос склада", "запрос склад"),         WAREHOUSE_PANEL_EMBED, WarehousePanelView),
+    (
+        "roles",
+        ("получение роли", "получение", "роли"),
+        PANEL_EMBED,
+        PanelView,
+    ),
+    (
+        "supply",
+        ("запросы поставок", "поставок"),
+        SUPPLY_PANEL_EMBED,
+        SupplyPanelView,
+    ),
+    (
+        "vacation",
+        ("оос отпуск", "отпуск"),
+        VACATION_PANEL_EMBED,
+        VacationPanelView,
+    ),
+    (
+        "dismissal",
+        ("рапорта увольнение", "увольнение"),
+        DISMISSAL_PANEL_EMBED,
+        DismissalPanelView,
+    ),
+    (
+        "warehouse",
+        ("запрос склада", "запрос склад"),
+        WAREHOUSE_PANEL_EMBED,
+        WarehousePanelView,
+    ),
 ]
 
 
-
-# ==================== АВТОМАТИЧЕСКОЕ СНЯТИЕ ЧС ====================
+# ============================================================
+# АВТОМАТИЧЕСКОЕ СНЯТИЕ ЧС
+# ============================================================
 
 @tasks.loop(minutes=5)
 async def check_blacklist_expiration():
@@ -587,63 +1106,83 @@ async def check_blacklist_expiration():
         return
 
     blacklist = data.setdefault("blacklist", {})
-
     now = datetime.now(timezone.utc)
+
     expired_users = []
 
     for user_id, entry in list(blacklist.items()):
         try:
-            expires_at = datetime.fromisoformat(entry["expires_at"])
+            expires_at = datetime.fromisoformat(
+                entry["expires_at"]
+            )
 
             if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
+                expires_at = expires_at.replace(
+                    tzinfo=timezone.utc
+                )
 
             if now >= expires_at:
                 expired_users.append(user_id)
 
         except (ValueError, KeyError, TypeError):
-         logger.warning("Некорректная запись ЧС для пользователя %s", user_id)
+            logger.warning(
+                "Некорректная запись ЧС для пользователя %s",
+                user_id,
+            )
 
     for user_id in expired_users:
-        member = guild.get_member(int(user_id))
+        try:
+            numeric_id = int(user_id)
+        except (ValueError, TypeError):
+            blacklist.pop(user_id, None)
+            save_data(data)
+            continue
+
+        member = guild.get_member(numeric_id)
 
         if member is None:
             try:
-                member = await guild.fetch_member(int(user_id))
+                member = await guild.fetch_member(numeric_id)
+
             except discord.NotFound:
-                # Пользователь покинул сервер — запись можно закрыть.
                 blacklist.pop(user_id, None)
                 save_data(data)
                 continue
+
             except discord.HTTPException as error:
                 logger.warning(
                     "Не удалось получить участника %s: %s",
                     user_id,
-                    error
+                    error,
                 )
                 continue
 
         try:
-            name = get_saved_name(int(user_id))
+            name = get_saved_name(numeric_id)
 
             if not name:
                 name = clean_name(member)
 
+            new_nick = f"Уволен | {name}"[:32]
+
             await member.edit(
-                nick=f"Уволен | {name}",
-                reason="Истёк срок ЧС — 14 дней"
+                nick=new_nick,
+                reason="Истёк срок ЧС — 14 дней",
             )
 
             blacklist.pop(user_id, None)
             save_data(data)
 
-            logger.info("Срок ЧС истёк: %s", user_id)
+            logger.info(
+                "Срок ЧС истёк: %s",
+                user_id,
+            )
 
         except discord.HTTPException as error:
             logger.warning(
                 "Не удалось снять ЧС с %s: %s",
                 user_id,
-                error
+                error,
             )
 
 
@@ -652,23 +1191,58 @@ async def before_blacklist_check():
     await bot.wait_until_ready()
 
 
+# ============================================================
+# ON_READY
+# ============================================================
+
 @bot.event
 async def on_ready():
-    logger.info("Начинается on_ready")
+    logger.info(
+        "Бот запущен: %s",
+        bot.user,
+    )
+
     guild = bot.get_guild(GUILD_ID)
 
-    logger.info("Бот запущен: %s", bot.user)
+    if guild is None:
+        logger.error(
+            "Сервер с ID %s не найден.",
+            GUILD_ID,
+        )
+        return
 
-    if guild:
-        for key, keywords, embed, view in PANEL_DEFS:
-            ch = find_channel(guild, *keywords)
-            if ch:
-                asyncio.create_task(post_panel(ch, key, embed, view()))
+    for key, keywords, embed, view_class in PANEL_DEFS:
+        channel = find_channel(guild, *keywords)
 
-        # Проверяем ЧС при запуске бота
-        if not check_blacklist_expiration.is_running():
-            check_blacklist_expiration.start()
-            logger.info("on_ready полностью завершён")
+        if channel is None:
+            logger.warning(
+                "Не найден канал панели '%s'.",
+                key,
+            )
+            continue
+
+        try:
+            await post_panel(
+                channel,
+                key,
+                embed,
+                view_class(),
+            )
+        except discord.HTTPException:
+            logger.exception(
+                "Не удалось разместить панель '%s'.",
+                key,
+            )
+
+    if not check_blacklist_expiration.is_running():
+        check_blacklist_expiration.start()
+
+    logger.info("on_ready полностью завершён.")
+
+
+# ============================================================
+# ПОДКЛЮЧЕНИЕ COGS
+# ============================================================
 
 applications.configure_applications(
     data=data,
@@ -678,6 +1252,7 @@ applications.configure_applications(
     panel_embed=PANEL_EMBED,
     panel_view=PanelView,
 )
+
 
 approvals.configure_approvals(
     data=data,
@@ -689,6 +1264,7 @@ approvals.configure_approvals(
     now_date=now_date,
     audit_send=audit_send,
 )
+
 
 personnel.configure_personnel(
     data=data,
@@ -711,6 +1287,8 @@ personnel.configure_personnel(
     current_unit_role=current_unit_role,
     unit_nick=unit_nick,
 )
+
+
 supply.configure_supply(
     get_org=get_org,
     post_panel=post_panel,
@@ -720,6 +1298,8 @@ supply.configure_supply(
     mark_decided=mark_decided,
     msk=MSK,
 )
+
+
 vacation.configure_vacation(
     get_saved_name=get_saved_name,
     clean_name=clean_name,
@@ -732,6 +1312,8 @@ vacation.configure_vacation(
     mark_decided=mark_decided,
     msk=MSK,
 )
+
+
 dismissal.configure_dismissal(
     get_saved_name=get_saved_name,
     clean_name=clean_name,
@@ -751,6 +1333,8 @@ dismissal.configure_dismissal(
     mark_decided=mark_decided,
     msk=MSK,
 )
+
+
 warehouse.configure_warehouse(
     wh_temp=wh_temp,
     post_panel=post_panel,
@@ -762,5 +1346,10 @@ warehouse.configure_warehouse(
     mark_decided=mark_decided,
     msk=MSK,
 )
+
+
+# ============================================================
+# ЗАПУСК
+# ============================================================
 
 bot.run(TOKEN)

@@ -1,9 +1,53 @@
 
+def _get_static_entry(data, user_id: int):
+    if not isinstance(data, dict):
+        return None
+
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        return None
+
+    statics = data.get("statics")
+
+    if not isinstance(statics, dict):
+        return None
+
+    entry = statics.get(str(user_id))
+
+    if not isinstance(entry, dict):
+        return None
+
+    return entry
+
+
 def get_saved_name(data, user_id: int):
-    entry = data.setdefault("statics", {}).get(str(user_id), {})
-    return entry.get("name")
+    entry = _get_static_entry(data, user_id)
+
+    if entry is None:
+        return None
+
+    name = entry.get("name")
+
+    if not isinstance(name, str):
+        return None
+
+    name = name.strip()
+
+    return name or None
 
 
 def get_static(data, user_id: int):
-    entry = data.setdefault("statics", {}).get(str(user_id), {})
-    return entry.get("static", "—")
+    entry = _get_static_entry(data, user_id)
+
+    if entry is None:
+        return "—"
+
+    static = entry.get("static")
+
+    if static is None:
+        return "—"
+
+    static = str(static).strip()
+
+    return static or "—"
