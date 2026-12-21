@@ -28,7 +28,7 @@ def _cleanup_cooldowns(now: float):
 
     expired = [
         key
-        for key, timestamp in button_cooldowns.items()
+        for key, timestamp in list(button_cooldowns.items())
         if now - timestamp > BUTTON_COOLDOWN * 2
     ]
 

@@ -26,6 +26,7 @@ _submit_locks = {}
 _last_submission = {}
 
 SUBMISSION_COOLDOWN = 60
+SENDING_RESERVATION_TTL = 900
 
 
 def configure_applications(
@@ -50,28 +51,57 @@ def configure_applications(
     _is_blacklisted = is_blacklisted
 
 
-def _get_lock(user_id):
-    if user_id not in _submit_locks:
-        _submit_locks[user_id] = asyncio.Lock()
-
-    return _submit_locks[user_id]
-
-
 def _clean(value):
     return str(value or "").strip()
 
 
 def _get_pending_applications():
     if not isinstance(_app_data, dict):
-        return {}
+        raise RuntimeError("Хранилище заявок не настроено.")
 
     pending = _app_data.setdefault("pending_applications", {})
 
     if not isinstance(pending, dict):
-        pending = {}
-        _app_data["pending_applications"] = pending
+        raise RuntimeError("Некорректный раздел pending_applications.")
 
     return pending
+
+
+def _save():
+    if not callable(_save_data):
+        raise RuntimeError("Функция сохранения данных не настроена.")
+
+    _save_data(_app_data)
+
+
+def _check_blacklist(user_id):
+    if not callable(_is_blacklisted):
+        logger.error("Проверка ЧС не подключена к applications.py.")
+        return True
+
+    try:
+        return bool(_is_blacklisted(user_id))
+    except Exception:
+        logger.exception(
+            "Ошибка проверки ЧС пользователя %s.",
+            user_id,
+        )
+        return True
+
+
+def _get_lock(user_id):
+    user_id = int(user_id)
+
+    if user_id not in _submit_locks:
+        _submit_locks[user_id] = asyncio.Lock()
+
+    return _submit_locks[user_id]
+
+
+def _cleanup_locks():
+    for user_id, lock in list(_submit_locks.items()):
+        if not lock.locked():
+            _submit_locks.pop(user_id, None)
 
 
 def _valid_name(value):
@@ -127,36 +157,56 @@ def _validate_fields(fields):
             "и иметь длину от 1 до 32 символов.",
         )
 
-    for field_name in (
-        "Удостоверение (ссылка)",
-    ):
-        if field_name in fields:
-            if not _valid_url(fields[field_name]):
-                return (
-                    False,
-                    f"В поле «{field_name}» укажи корректную HTTPS-ссылку.",
-                )
+    if "Удостоверение (ссылка)" in fields:
+        if not _valid_url(fields["Удостоверение (ссылка)"]):
+            return (
+                False,
+                "В поле «Удостоверение (ссылка)» "
+                "укажи корректную HTTPS-ссылку.",
+            )
 
     for field_name, value in fields.items():
         if len(_clean(value)) > 300:
-            return (
-                False,
-                f"Поле «{field_name}» слишком длинное.",
-            )
+            return False, f"Поле «{field_name}» слишком длинное."
 
     if "Организация (сокращенно)" in fields:
         org = _clean(fields["Организация (сокращенно)"])
 
         if len(org) < 2:
-            return (
-                False,
-                "Укажи название организации.",
-            )
+            return False, "Укажи название организации."
 
     return True, None
 
 
+def _make_embed(user, app_type, fields):
+    embed = discord.Embed(
+        title=f"Заявка: {app_type}",
+        description=f"Заявитель: {user.mention}",
+        color=discord.Color.orange(),
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    for field_name, value in fields.items():
+        value = _clean(value) or "—"
+
+        embed.add_field(
+            name=field_name[:256],
+            value=value[:1024],
+            inline=False,
+        )
+
+    embed.set_footer(
+        text=f"ID заявителя: {user.id} • Тип: {app_type}"
+    )
+
+    return embed
+
+
 async def _safe_post_panel(channel):
+    if not callable(_post_panel) or not callable(_panel_view):
+        logger.error("Функции публикации панели заявок не настроены.")
+        return
+
     try:
         await _post_panel(
             channel,
@@ -166,9 +216,57 @@ async def _safe_post_panel(channel):
         )
     except Exception:
         logger.exception(
-            "Не удалось обновить панель заявок в канале %s",
+            "Не удалось обновить панель заявок в канале %s.",
             getattr(channel, "id", "unknown"),
         )
+
+
+def _remove_reservation(user_id):
+    pending = _get_pending_applications()
+    pending.pop(str(user_id), None)
+
+    try:
+        _save()
+    except Exception:
+        logger.exception(
+            "Не удалось удалить резерв заявки пользователя %s.",
+            user_id,
+        )
+
+
+def _has_pending_application(user_id):
+    pending = _get_pending_applications()
+    key = str(user_id)
+    entry = pending.get(key)
+
+    if not isinstance(entry, dict):
+        return False
+
+    # Незавершённый резерв после аварийного прерывания
+    # удаляется через установленное время.
+    if entry.get("status") == "sending":
+        created_at = entry.get("created_at")
+
+        try:
+            created = datetime.fromisoformat(created_at)
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+
+            age = (
+                datetime.now(timezone.utc) - created
+            ).total_seconds()
+
+            if age > SENDING_RESERVATION_TTL:
+                pending.pop(key, None)
+                _save()
+                return False
+        except (TypeError, ValueError):
+            logger.warning(
+                "Некорректная дата резерва заявки пользователя %s.",
+                user_id,
+            )
+
+    return True
 
 
 class ApplicantModal(BaseModal):
@@ -186,14 +284,28 @@ class ApplicantModal(BaseModal):
             )
             return
 
-        if not isinstance(_app_data, dict) or not callable(_save_data):
+        if (
+            not isinstance(_app_data, dict)
+            or not callable(_save_data)
+            or not callable(_approve_view)
+        ):
             await interaction.response.send_message(
-                "Система заявок временно недоступна. Обратись к администрации.",
+                "Система заявок временно недоступна. "
+                "Обратись к администрации.",
                 ephemeral=True,
             )
             return
 
         user = interaction.user
+
+        # Проверяем ЧС до обработки заявки.
+        if _check_blacklist(user.id):
+            await interaction.response.send_message(
+                "Ты находишься в чёрном списке "
+                "и не можешь подавать заявки.",
+                ephemeral=True,
+            )
+            return
 
         valid, error = _validate_fields(fields)
 
@@ -207,36 +319,31 @@ class ApplicantModal(BaseModal):
         lock = _get_lock(user.id)
 
         async with lock:
-            # Проверка чёрного списка, если функция передана из main.py.
-            if callable(_is_blacklisted):
-                try:
-                    if _is_blacklisted(user.id):
-                        await interaction.response.send_message(
-                            "Ты не можешь подавать заявки, "
-                            "пока находишься в чёрном списке.",
-                            ephemeral=True,
-                        )
-                        return
-                except Exception:
-                    logger.exception(
-                        "Ошибка проверки чёрного списка пользователя %s",
-                        user.id,
-                    )
+            # Повторная проверка ЧС непосредственно перед отправкой.
+            if _check_blacklist(user.id):
+                await interaction.response.send_message(
+                    "Ты не можешь подавать заявки, "
+                    "пока находишься в чёрном списке.",
+                    ephemeral=True,
+                )
+                return
+
+            try:
+                if _has_pending_application(user.id):
                     await interaction.response.send_message(
-                        "Не удалось проверить возможность подачи заявки. "
-                        "Попробуй позже.",
+                        "У тебя уже есть заявка на рассмотрении. "
+                        "Дождись решения администрации.",
                         ephemeral=True,
                     )
                     return
-
-            # Проверка уже существующей ожидающей заявки.
-            pending = _get_pending_applications()
-            pending_entry = pending.get(str(user.id))
-
-            if pending_entry:
+            except Exception:
+                logger.exception(
+                    "Ошибка проверки ожидающих заявок пользователя %s.",
+                    user.id,
+                )
                 await interaction.response.send_message(
-                    "У тебя уже есть заявка на рассмотрении. "
-                    "Дождись решения администрации.",
+                    "Не удалось проверить предыдущие заявки. "
+                    "Попробуй позже.",
                     ephemeral=True,
                 )
                 return
@@ -254,69 +361,97 @@ class ApplicantModal(BaseModal):
                 )
                 return
 
-            emb = discord.Embed(
-                title=f"Заявка: {self.app_type}",
-                description=f"Заявитель: {user.mention}",
-                color=discord.Color.orange(),
-                timestamp=datetime.now(timezone.utc),
-            )
+            # Сначала сохраняем резерв. Это защищает от двойной
+            # отправки при одновременных нажатиях и сбоях.
+            pending = _get_pending_applications()
+            pending[str(user.id)] = {
+                "message_id": None,
+                "type": self.app_type,
+                "status": "sending",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
 
-            for field_name, value in fields.items():
-                value = _clean(value) or "—"
+            try:
+                _save()
+            except Exception:
+                pending.pop(str(user.id), None)
 
-                emb.add_field(
-                    name=field_name[:256],
-                    value=value[:1024],
-                    inline=False,
+                logger.exception(
+                    "Не удалось создать резерв заявки пользователя %s.",
+                    user.id,
                 )
 
-            emb.set_footer(
-                text=(
-                    f"ID заявителя: {user.id} "
-                    f"• Тип: {self.app_type}"
+                await interaction.response.send_message(
+                    "Не удалось сохранить заявку. "
+                    "Попробуй позже.",
+                    ephemeral=True,
                 )
-            )
+                return
+
+            embed = _make_embed(user, self.app_type, fields)
 
             await interaction.response.defer(ephemeral=True)
 
             try:
                 request_message = await interaction.channel.send(
-                    embed=emb,
+                    embed=embed,
                     view=_approve_view(),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
 
             except discord.Forbidden:
+                _remove_reservation(user.id)
+
                 await interaction.followup.send(
                     "Бот не может отправить заявку в этот канал. "
-                    "Проверь права на отправку сообщений и встраивание ссылок.",
+                    "Проверь права на отправку сообщений "
+                    "и встраивание ссылок.",
                     ephemeral=True,
                 )
                 return
 
             except discord.HTTPException:
+                _remove_reservation(user.id)
+
                 logger.exception(
-                    "Discord не принял заявку пользователя %s",
+                    "Discord не принял заявку пользователя %s.",
                     user.id,
                 )
+
                 await interaction.followup.send(
                     "Не удалось отправить заявку. Попробуй позже.",
                     ephemeral=True,
                 )
                 return
 
-            # Сохраняем ID сообщения, чтобы не допускать повторную подачу.
+            except Exception:
+                _remove_reservation(user.id)
+
+                logger.exception(
+                    "Неожиданная ошибка отправки заявки пользователя %s.",
+                    user.id,
+                )
+
+                await interaction.followup.send(
+                    "Произошла ошибка при отправке заявки. "
+                    "Попробуй позже.",
+                    ephemeral=True,
+                )
+                return
+
+            # Обновляем резерв ID отправленного сообщения.
             pending[str(user.id)] = {
-                "message_id": request_message.id,
+                "message_id": str(request_message.id),
                 "type": self.app_type,
+                "status": "pending",
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
 
             try:
-                _save_data(_app_data)
+                _save()
             except Exception:
                 logger.exception(
-                    "Не удалось сохранить ожидающую заявку пользователя %s",
+                    "Не удалось сохранить ID заявки пользователя %s.",
                     user.id,
                 )
 
@@ -330,6 +465,8 @@ class ApplicantModal(BaseModal):
             asyncio.create_task(
                 _safe_post_panel(interaction.channel)
             )
+
+        _cleanup_locks()
 
 
 class VSRFModal(ApplicantModal):

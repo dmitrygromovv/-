@@ -1,7 +1,8 @@
 
 import asyncio
 import logging
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 
 import discord
 from discord import ui
@@ -29,22 +30,24 @@ _blacklist_send = None
 _mark_decided = None
 _msk = None
 
+_data = None
+_save_data = None
+
 _decision_locks = {}
+_submission_locks = {}
 _decided_messages = set()
+_last_submission = {}
 
+_SUBMISSION_COOLDOWN = 60
+_PENDING_TIMEOUT = 86400
 
-# Роли, которые нельзя снимать при обычном увольнении.
 _PROTECTED_ROLE_IDS = {
-    1579965755875790962,  # Штаб
-    1579965779955417149,  # Военная полиция
-    1579965782119416049,  # Отдел кадров
-    1579965886113255525,  # Руководитель структуры
+    1579965755875790962,
+    1579965779955417149,
+    1579965782119416049,
+    1579965886113255525,
 }
 
-
-# Только организационные роли, которые снимаются при увольнении.
-# Используются ID, а не названия, чтобы переименование роли
-# не нарушило работу увольнения.
 _ORGANIZATION_ROLE_IDS = {
     # Звания
     1579970726499328061,
@@ -68,24 +71,24 @@ _ORGANIZATION_ROLE_IDS = {
     1579965891788148926,
 
     # Общие кадровые роли
-    1579965759399010314,  # Дисциплинарные взыскания
-    1579965803493728410,  # Военнослужащий
-    1579965806119485702,  # Должность
-    1579965775924695160,  # Подразделение
-    1579965889476960307,  # Звание
+    1579965759399010314,
+    1579965803493728410,
+    1579965806119485702,
+    1579965775924695160,
+    1579965889476960307,
 
     # Дополнительные роли
-    1579965854567899177,  # Гости
-    1579965857780604969,  # Доступ к поставкам
-    1579965887455166474,  # Государственный сотрудник
+    1579965854567899177,
+    1579965857780604969,
+    1579965887455166474,
 
     # Подразделения
-    1579965783411396671,  # ССО
-    1579965784724087005,  # ОБС
-    1579965785814736936,  # Учебный батальон
-    1579965786792001610,  # Медицинская служба
-    1579965789375827999,  # Академия УБ
-    1579965790139056153,  # Курсант УКМБ
+    1579965783411396671,
+    1579965784724087005,
+    1579965785814736936,
+    1579965786792001610,
+    1579965789375827999,
+    1579965790139056153,
 }
 
 
@@ -107,6 +110,8 @@ def configure_dismissal(
     blacklist_send,
     mark_decided,
     msk,
+    data=None,
+    save_data=None,
 ):
     global _get_saved_name, _clean_name, _get_static
     global _current_rank, _now_date
@@ -115,6 +120,7 @@ def configure_dismissal(
     global _blacklist_ranks, _batch_edit, _audit_send
     global _add_to_blacklist, _blacklist_send
     global _mark_decided, _msk
+    global _data, _save_data
 
     _get_saved_name = get_saved_name
     _clean_name = clean_name
@@ -134,8 +140,80 @@ def configure_dismissal(
     _mark_decided = mark_decided
     _msk = msk
 
+    _data = data
+    _save_data = save_data
+
+
+def _storage_ready():
+    return isinstance(_data, dict) and callable(_save_data)
+
+
+def _save():
+    if not _storage_ready():
+        logger.error("Хранилище увольнений не подключено.")
+        return False
+
+    try:
+        _save_data(_data)
+        return True
+    except Exception:
+        logger.exception("Не удалось сохранить данные увольнений.")
+        return False
+
+
+def _get_requests():
+    if not _storage_ready():
+        return None
+
+    requests = _data.setdefault("dismissal_requests", {})
+
+    if not isinstance(requests, dict):
+        requests = {}
+        _data["dismissal_requests"] = requests
+
+    return requests
+
+
+def _get_decisions():
+    if not _storage_ready():
+        return None
+
+    decisions = _data.setdefault("dismissal_decisions", {})
+
+    if not isinstance(decisions, dict):
+        decisions = {}
+        _data["dismissal_decisions"] = decisions
+
+    return decisions
+
+
+def _get_submission_lock(user_id):
+    if len(_submission_locks) > 500:
+        for old_id, old_lock in list(_submission_locks.items()):
+            if not old_lock.locked():
+                _submission_locks.pop(old_id, None)
+
+            if len(_submission_locks) <= 400:
+                break
+
+    lock = _submission_locks.get(user_id)
+
+    if lock is None:
+        lock = asyncio.Lock()
+        _submission_locks[user_id] = lock
+
+    return lock
+
 
 def _get_decision_lock(message_id):
+    if len(_decision_locks) > 500:
+        for old_id, old_lock in list(_decision_locks.items()):
+            if not old_lock.locked():
+                _decision_locks.pop(old_id, None)
+
+            if len(_decision_locks) <= 400:
+                break
+
     lock = _decision_locks.get(message_id)
 
     if lock is None:
@@ -145,8 +223,70 @@ def _get_decision_lock(message_id):
     return lock
 
 
+def _reserve_request(user_id):
+    requests = _get_requests()
+
+    if requests is None:
+        return False, "Хранилище заявок недоступно."
+
+    now = time.time()
+    key = str(user_id)
+    current = requests.get(key)
+
+    if isinstance(current, dict):
+        status = current.get("status")
+        created_at = current.get("created_at", 0)
+
+        if status in ("pending", "processing"):
+            if now - created_at < _PENDING_TIMEOUT:
+                return False, "У тебя уже есть рапорт на увольнение на рассмотрении."
+
+            requests.pop(key, None)
+
+        elif status == "approved":
+            return False, "Твой рапорт на увольнение уже одобрен."
+
+    last = _last_submission.get(user_id, 0)
+
+    if now - last < _SUBMISSION_COOLDOWN:
+        remaining = int(_SUBMISSION_COOLDOWN - (now - last))
+        return False, f"Подожди {remaining} сек. перед повторной отправкой."
+
+    requests[key] = {
+        "status": "pending",
+        "created_at": now,
+        "message_id": None,
+    }
+
+    if not _save():
+        requests.pop(key, None)
+        return False, "Не удалось сохранить рапорт. Попробуй позже."
+
+    _last_submission[user_id] = now
+    return True, None
+
+
+def _release_failed_request(user_id):
+    requests = _get_requests()
+
+    if requests is None:
+        return
+
+    key = str(user_id)
+    current = requests.get(key)
+
+    if isinstance(current, dict) and current.get("status") == "pending":
+        requests.pop(key, None)
+        _save()
+
+
 def _is_decided(message):
     if message.id in _decided_messages:
+        return True
+
+    decisions = _get_decisions()
+
+    if decisions is not None and str(message.id) in decisions:
         return True
 
     if not message.embeds:
@@ -157,7 +297,6 @@ def _is_decided(message):
     if "Рассмотрел -" in description:
         return True
 
-    # После обработки кнопки удаляются общей функцией mark_decided.
     if not message.components:
         return True
 
@@ -183,7 +322,22 @@ def _has_protected_role(member):
     )
 
 
+def _batch_edit_success(result):
+    if isinstance(result, tuple):
+        return (
+            len(result) >= 2
+            and bool(result[0])
+            and bool(result[1])
+        )
+
+    return bool(result)
+
+
 async def _safe_post_panel(channel):
+    if not callable(_post_panel):
+        logger.error("Функция публикации панели увольнения не настроена.")
+        return
+
     try:
         await _post_panel(
             channel,
@@ -222,110 +376,154 @@ class DismissalModal(BaseModal):
         user = interaction.user
         reason = self.reason.value.strip()
 
-        if len(reason) < 2:
+        if not 2 <= len(reason) <= 100:
             await interaction.response.send_message(
-                "Укажи причину увольнения.",
+                "Укажи причину увольнения длиной от 2 до 100 символов.",
                 ephemeral=True,
             )
             return
 
-        try:
-            name = _get_saved_name(user.id) or _clean_name(user)
-            static = _get_static(user.id) or "Не указан"
-            rank = _current_rank(user) or "—"
-            date = _now_date()
-        except Exception:
-            logger.exception(
-                "Не удалось получить данные для рапорта участника %s",
-                user.id,
-            )
+        if not _storage_ready():
             await interaction.response.send_message(
-                "Не удалось получить кадровые данные. "
-                "Обратись в отдел кадров.",
+                "Система увольнений временно недоступна.",
                 ephemeral=True,
             )
             return
 
-        emb = discord.Embed(
-            title="🚪 Рапорт на увольнение",
-            description=f"Рапорт от {user.mention}",
-            color=discord.Color.red(),
-            timestamp=datetime.now(_msk),
-        )
-
-        emb.set_author(
-            name=user.display_name,
-            icon_url=user.display_avatar.url,
-        )
-
-        emb.add_field(
-            name="Имя Фамилия",
-            value=str(name)[:1024],
-            inline=False,
-        )
-
-        emb.add_field(
-            name="Номер паспорта (статик)",
-            value=str(static)[:1024],
-            inline=False,
-        )
-
-        emb.add_field(
-            name="Звание",
-            value=str(rank)[:1024],
-            inline=False,
-        )
-
-        emb.add_field(
-            name="Дата",
-            value=str(date)[:1024],
-            inline=False,
-        )
-
-        emb.add_field(
-            name="Причина",
-            value=reason[:1024],
-            inline=False,
-        )
-
-        emb.set_footer(
-            text=f"ID заявителя: {user.id} • Тип: УВОЛЬНЕНИЕ"
-        )
-
-        await interaction.response.defer(ephemeral=True)
-
-        try:
-            await interaction.channel.send(
-                content=user.mention,
-                embed=emb,
-                view=DismissalDecideView(),
+        if not all(callable(func) for func in (
+            _get_saved_name,
+            _clean_name,
+            _get_static,
+            _current_rank,
+            _now_date,
+        )):
+            await interaction.response.send_message(
+                "Система увольнений временно недоступна.",
+                ephemeral=True,
             )
-        except discord.Forbidden:
+            return
+
+        async with _get_submission_lock(user.id):
+            allowed, error = _reserve_request(user.id)
+
+            if not allowed:
+                await interaction.response.send_message(
+                    error,
+                    ephemeral=True,
+                )
+                return
+
+            try:
+                name = _get_saved_name(user.id) or _clean_name(user)
+                static = _get_static(user.id) or "Не указан"
+                rank = _current_rank(user) or "—"
+                date = _now_date()
+            except Exception:
+                logger.exception(
+                    "Не удалось получить данные для рапорта участника %s",
+                    user.id,
+                )
+                _release_failed_request(user.id)
+
+                await interaction.response.send_message(
+                    "Не удалось получить кадровые данные. "
+                    "Обратись в отдел кадров.",
+                    ephemeral=True,
+                )
+                return
+
+            emb = discord.Embed(
+                title="🚪 Рапорт на увольнение",
+                description=f"Рапорт от {user.mention}",
+                color=discord.Color.red(),
+                timestamp=datetime.now(timezone.utc),
+            )
+
+            emb.set_author(
+                name=user.display_name,
+                icon_url=user.display_avatar.url,
+            )
+
+            emb.add_field(
+                name="Имя Фамилия",
+                value=str(name)[:1024] or "—",
+                inline=False,
+            )
+
+            emb.add_field(
+                name="Номер паспорта (статик)",
+                value=str(static)[:1024] or "—",
+                inline=False,
+            )
+
+            emb.add_field(
+                name="Звание",
+                value=str(rank)[:1024] or "—",
+                inline=False,
+            )
+
+            emb.add_field(
+                name="Дата",
+                value=str(date)[:1024] or "—",
+                inline=False,
+            )
+
+            emb.add_field(
+                name="Причина",
+                value=reason,
+                inline=False,
+            )
+
+            emb.set_footer(
+                text=f"ID заявителя: {user.id} • Тип: УВОЛЬНЕНИЕ"
+            )
+
+            await interaction.response.defer(ephemeral=True)
+
+            try:
+                sent_message = await interaction.channel.send(
+                    content=user.mention,
+                    embed=emb,
+                    view=DismissalDecideView(),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.Forbidden:
+                _release_failed_request(user.id)
+
+                await interaction.followup.send(
+                    "Бот не может отправить рапорт. "
+                    "Проверь права на отправку сообщений и встраивание ссылок.",
+                    ephemeral=True,
+                )
+                return
+            except discord.HTTPException:
+                logger.exception(
+                    "Не удалось отправить рапорт участника %s",
+                    user.id,
+                )
+                _release_failed_request(user.id)
+
+                await interaction.followup.send(
+                    "Не удалось отправить рапорт. Попробуй позже.",
+                    ephemeral=True,
+                )
+                return
+
+            requests = _get_requests()
+            requests[str(user.id)]["message_id"] = sent_message.id
+
+            if not _save():
+                logger.error(
+                    "Рапорт %s отправлен, но его ID не сохранён.",
+                    sent_message.id,
+                )
+
             await interaction.followup.send(
-                "Бот не может отправить рапорт. "
-                "Проверь права на отправку сообщений и встраивание ссылок.",
+                "Рапорт отправлен на рассмотрение!",
                 ephemeral=True,
             )
-            return
-        except discord.HTTPException:
-            logger.exception(
-                "Не удалось отправить рапорт участника %s",
-                user.id,
-            )
-            await interaction.followup.send(
-                "Не удалось отправить рапорт. Попробуй позже.",
-                ephemeral=True,
-            )
-            return
 
-        await interaction.followup.send(
-            "Рапорт отправлен на рассмотрение!",
-            ephemeral=True,
-        )
-
-        asyncio.create_task(
-            _safe_post_panel(interaction.channel)
-        )
+            asyncio.create_task(_safe_post_panel(interaction.channel))
 
 
 class DismissalPanelView(BaseView):
@@ -347,12 +545,16 @@ class DismissalDecideView(BaseView):
         super().__init__(timeout=None)
 
     async def _common(self, interaction):
-        if (
-            interaction.guild is None
-            or interaction.message is None
-        ):
+        if interaction.guild is None or interaction.message is None:
             await interaction.response.send_message(
                 "Не удалось определить сервер или рапорт.",
+                ephemeral=True,
+            )
+            return None
+
+        if not callable(_staff_check):
+            await interaction.response.send_message(
+                "Проверка прав временно недоступна.",
                 ephemeral=True,
             )
             return None
@@ -363,15 +565,17 @@ class DismissalDecideView(BaseView):
             logger.exception(
                 "Ошибка проверки прав при рассмотрении увольнения"
             )
-
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "Не удалось проверить права. Попробуй позже.",
-                    ephemeral=True,
-                )
+            await interaction.response.send_message(
+                "Не удалось проверить права. Попробуй позже.",
+                ephemeral=True,
+            )
             return None
 
         if not allowed:
+            await interaction.response.send_message(
+                "У тебя нет прав для рассмотрения рапортов.",
+                ephemeral=True,
+            )
             return None
 
         try:
@@ -386,10 +590,7 @@ class DismissalDecideView(BaseView):
             applicant_id = None
             request_type = None
 
-        if (
-            applicant_id is None
-            or request_type != "УВОЛЬНЕНИЕ"
-        ):
+        if applicant_id is None or request_type != "УВОЛЬНЕНИЕ":
             await interaction.response.send_message(
                 "Не удалось определить заявителя или тип рапорта.",
                 ephemeral=True,
@@ -405,6 +606,35 @@ class DismissalDecideView(BaseView):
 
         return applicant_id
 
+    async def _fetch_member(self, interaction, applicant_id):
+        try:
+            member = (
+                interaction.guild.get_member(applicant_id)
+                or await interaction.guild.fetch_member(applicant_id)
+            )
+            return member
+        except discord.NotFound:
+            await interaction.followup.send(
+                "Заявитель больше не состоит на сервере.",
+                ephemeral=True,
+            )
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "Бот не может получить данные заявителя.",
+                ephemeral=True,
+            )
+        except discord.HTTPException:
+            logger.exception(
+                "Не удалось получить участника %s",
+                applicant_id,
+            )
+            await interaction.followup.send(
+                "Не удалось получить участника сервера. Попробуй позже.",
+                ephemeral=True,
+            )
+
+        return None
+
     @discord.ui.button(
         label="Одобрить",
         style=discord.ButtonStyle.success,
@@ -417,18 +647,17 @@ class DismissalDecideView(BaseView):
         if applicant_id is None:
             return
 
-        message = interaction.message
-        message_id = message.id
+        message_id = interaction.message.id
 
         async with _get_decision_lock(message_id):
-            if _is_decided(message):
+            if _is_decided(interaction.message):
                 await interaction.response.send_message(
                     "Этот рапорт уже был обработан.",
                     ephemeral=True,
                 )
                 return
 
-            if not message.embeds:
+            if not interaction.message.embeds:
                 await interaction.response.send_message(
                     "В рапорте отсутствуют данные.",
                     ephemeral=True,
@@ -437,30 +666,26 @@ class DismissalDecideView(BaseView):
 
             await interaction.response.defer(ephemeral=True)
 
-            try:
-                member = (
-                    interaction.guild.get_member(applicant_id)
-                    or await interaction.guild.fetch_member(applicant_id)
-                )
-            except discord.NotFound:
+            member = await self._fetch_member(
+                interaction,
+                applicant_id,
+            )
+
+            if member is None:
+                return
+
+            if member.bot:
                 await interaction.followup.send(
-                    "Заявитель больше не состоит на сервере.",
+                    "Нельзя уволить бота через кадровый рапорт.",
                     ephemeral=True,
                 )
                 return
-            except discord.Forbidden:
+
+            executor = interaction.guild.get_member(interaction.user.id)
+
+            if executor is None:
                 await interaction.followup.send(
-                    "Бот не может получить данные заявителя.",
-                    ephemeral=True,
-                )
-                return
-            except discord.HTTPException:
-                logger.exception(
-                    "Не удалось получить участника %s",
-                    applicant_id,
-                )
-                await interaction.followup.send(
-                    "Не удалось получить участника сервера. Попробуй позже.",
+                    "Не удалось проверить твои права на сервере.",
                     ephemeral=True,
                 )
                 return
@@ -473,35 +698,36 @@ class DismissalDecideView(BaseView):
                 )
                 return
 
-            bot_member = interaction.guild.me
-
-            if (
-                bot_member is None
-                or member.top_role >= bot_member.top_role
-            ):
+            if member.top_role >= executor.top_role:
                 await interaction.followup.send(
-                    "Бот не может управлять ролями этого участника: "
-                    "проверь иерархию ролей.",
+                    "Нельзя увольнять участника с равной или более высокой "
+                    "ролью относительно твоей.",
                     ephemeral=True,
                 )
                 return
 
-            rank_now = _current_rank(member)
+            bot_member = interaction.guild.me
 
-            reason = (
-                _get_field(message.embeds[0], "Причина")
-                or "—"
-            )
-
-            blacklist = rank_now in (_blacklist_ranks or [])
-
-            remove_roles = _organization_roles(member)
+            if bot_member is None or member.top_role >= bot_member.top_role:
+                await interaction.followup.send(
+                    "Бот не может управлять ролями этого участника. "
+                    "Проверь иерархию ролей.",
+                    ephemeral=True,
+                )
+                return
 
             try:
+                rank_now = _current_rank(member)
+                reason = _get_field(
+                    interaction.message.embeds[0],
+                    "Причина",
+                ) or "—"
+
                 name = (
                     _get_saved_name(applicant_id)
                     or _clean_name(member)
                 )
+
                 static = _get_static(applicant_id) or "Не указан"
             except Exception:
                 logger.exception(
@@ -515,6 +741,9 @@ class DismissalDecideView(BaseView):
                 )
                 return
 
+            blacklist = rank_now in (_blacklist_ranks or [])
+            remove_roles = _organization_roles(member)
+
             nickname = (
                 f"Уволен + ЧС | {name}"
                 if blacklist
@@ -522,49 +751,67 @@ class DismissalDecideView(BaseView):
             )[:32]
 
             try:
-                success = await _batch_edit(
+                edit_result = await _batch_edit(
                     member,
                     remove=remove_roles,
                     nick=nickname,
                     reason=f"Увольнение: {interaction.user}",
                 )
-            except (discord.Forbidden, discord.HTTPException):
-                logger.exception(
-                    "Ошибка изменения участника при увольнении %s",
-                    applicant_id,
-                )
-                success = False
+
+                success = _batch_edit_success(edit_result)
+
             except Exception:
                 logger.exception(
-                    "Неожиданная ошибка при увольнении %s",
+                    "Ошибка изменения участника при увольнении %s",
                     applicant_id,
                 )
                 success = False
 
             if not success:
                 await interaction.followup.send(
-                    "Не удалось выполнить увольнение. "
-                    "Проверь права бота и иерархию ролей. "
+                    "Не удалось полностью выполнить увольнение: "
+                    "не все роли или никнейм удалось изменить. "
+                    "Проверь права и иерархию ролей. "
                     "Рапорт оставлен без решения.",
                     ephemeral=True,
                 )
                 return
 
-            # Изменения участника уже выполнены. Блокируем повторное
-            # действие в текущем сеансе даже при ошибке дальнейших шагов.
             _decided_messages.add(message_id)
 
             blacklist_ok = True
 
             if blacklist:
                 try:
-                    _add_to_blacklist(applicant_id)
+                    result = _add_to_blacklist(applicant_id)
+                    blacklist_ok = result is not False
                 except Exception:
                     blacklist_ok = False
                     logger.exception(
-                        "Не удалось добавить участника %s в чёрный список",
+                        "Не удалось добавить участника %s в ЧС",
                         applicant_id,
                     )
+
+            decisions = _get_decisions()
+
+            if decisions is not None:
+                decisions[str(message_id)] = {
+                    "status": "approved",
+                    "applicant_id": applicant_id,
+                    "executor_id": interaction.user.id,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+                _save()
+
+            requests = _get_requests()
+
+            if requests is not None:
+                requests[str(applicant_id)] = {
+                    "status": "approved",
+                    "message_id": message_id,
+                    "created_at": time.time(),
+                }
+                _save()
 
             try:
                 result = await _mark_decided(
@@ -578,8 +825,8 @@ class DismissalDecideView(BaseView):
                 )
                 await interaction.followup.send(
                     "Участник уволен, но сообщение рапорта не удалось "
-                    "обновить. Повторное действие заблокировано "
-                    "в текущем сеансе. Проверь сообщение вручную.",
+                    "обновить. Повторное действие заблокировано. "
+                    "Проверь сообщение вручную.",
                     ephemeral=True,
                 )
                 return
@@ -601,7 +848,7 @@ class DismissalDecideView(BaseView):
                     (
                         "Чёрный список",
                         (
-                            "Занесён на 14 дней за непрохождение академии"
+                            "Добавлен в ЧС"
                             if blacklist_ok
                             else "Не удалось добавить автоматически — нужна ручная проверка"
                         ),
@@ -663,11 +910,10 @@ class DismissalDecideView(BaseView):
         if applicant_id is None:
             return
 
-        message = interaction.message
-        message_id = message.id
+        message_id = interaction.message.id
 
         async with _get_decision_lock(message_id):
-            if _is_decided(message):
+            if _is_decided(interaction.message):
                 await interaction.response.send_message(
                     "Этот рапорт уже был обработан.",
                     ephemeral=True,
@@ -675,6 +921,24 @@ class DismissalDecideView(BaseView):
                 return
 
             await interaction.response.defer(ephemeral=True)
+
+            decisions = _get_decisions()
+
+            if decisions is not None:
+                decisions[str(message_id)] = {
+                    "status": "denied",
+                    "applicant_id": applicant_id,
+                    "executor_id": interaction.user.id,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+
+                if not _save():
+                    await interaction.followup.send(
+                        "Не удалось сохранить решение. "
+                        "Рапорт не был отклонён.",
+                        ephemeral=True,
+                    )
+                    return
 
             try:
                 result = await _mark_decided(
@@ -701,6 +965,16 @@ class DismissalDecideView(BaseView):
                 return
 
             _decided_messages.add(message_id)
+
+            requests = _get_requests()
+
+            if requests is not None:
+                requests[str(applicant_id)] = {
+                    "status": "denied",
+                    "message_id": message_id,
+                    "created_at": time.time(),
+                }
+                _save()
 
             await interaction.followup.send(
                 "Рапорт отклонён.",

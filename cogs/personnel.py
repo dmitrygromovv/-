@@ -1,5 +1,6 @@
 
 import asyncio
+import logging
 import re
 
 import discord
@@ -7,6 +8,8 @@ from discord import ui
 
 from cogs.base import BaseView, BaseModal
 
+
+logger = logging.getLogger("rmrp_bot")
 
 _data = None
 _save_data = None
@@ -81,6 +84,8 @@ def configure_personnel(
 
 
 def _get_lock(member_id):
+    member_id = int(member_id)
+
     if member_id not in _action_locks:
         _action_locks[member_id] = asyncio.Lock()
 
@@ -88,24 +93,40 @@ def _get_lock(member_id):
 
 
 async def _audit(*args, **kwargs):
+    if not callable(_audit_send):
+        logger.error("Функция кадрового аудита не настроена.")
+        return False
+
     try:
-        await _audit_send(*args, **kwargs)
+        result = await _audit_send(*args, **kwargs)
+
+        if result is False:
+            logger.error("Кадровый аудит не подтвердил отправку.")
+
+        return result is not False
+
     except Exception:
-        pass
+        logger.exception("Ошибка отправки кадрового аудита.")
+        return False
 
 
 async def _blacklist_log(*args, **kwargs):
+    if not callable(_blacklist_send):
+        logger.error("Функция аудита ЧС не настроена.")
+        return False
+
     try:
-        await _blacklist_send(*args, **kwargs)
+        result = await _blacklist_send(*args, **kwargs)
+        return result is not False
+
     except Exception:
-        pass
+        logger.exception("Ошибка отправки аудита ЧС.")
+        return False
 
 
 def _organization_roles(guild):
-    """
-    Возвращает только известные организационные роли.
-    Посторонние роли участника не затрагиваются.
-    """
+    """Возвращает только известные организационные роли."""
+
     names = {
         "дисциплинарные взыскания",
         "подразделение",
@@ -134,6 +155,22 @@ def _organization_roles(guild):
     return result
 
 
+def _has_staff_for_member(member):
+    if member is None or member.guild is None:
+        return False
+
+    staff_role = _find_role(member.guild, "штаб бригады")
+
+    if staff_role is None:
+        logger.error(
+            "Не найдена роль Штаба бригады при проверке участника %s.",
+            member.id,
+        )
+        return True
+
+    return staff_role in member.roles
+
+
 async def _check_target(interaction, member):
     if interaction.guild is None:
         await interaction.response.send_message(
@@ -156,6 +193,13 @@ async def _check_target(interaction, member):
         )
         return False
 
+    if member.bot:
+        await interaction.response.send_message(
+            "Нельзя выполнять кадровые действия в отношении ботов.",
+            ephemeral=True,
+        )
+        return False
+
     if member.guild_permissions.administrator:
         await interaction.response.send_message(
             "Нельзя выполнять кадровые действия в отношении администратора.",
@@ -165,7 +209,7 @@ async def _check_target(interaction, member):
 
     if _has_staff_for_member(member):
         await interaction.response.send_message(
-            "Нельзя выполнять кадровые действия в отношении другого сотрудника Штаба.",
+            "Нельзя выполнять кадровые действия в отношении сотрудника Штаба.",
             ephemeral=True,
         )
         return False
@@ -181,8 +225,8 @@ async def _check_target(interaction, member):
 
     if member.top_role >= bot_member.top_role:
         await interaction.response.send_message(
-            "Роль участника находится выше или на одном уровне с ролью бота. "
-            "Перемести роль бота выше.",
+            "Роль участника находится выше или на одном уровне "
+            "с ролью бота. Перемести роль бота выше.",
             ephemeral=True,
         )
         return False
@@ -198,20 +242,69 @@ async def _check_target(interaction, member):
     return True
 
 
-def _has_staff_for_member(member):
-    """
-    Проверяет наличие у цели роли Штаба по тем же критериям,
-    что и основная проверка персонала.
-    """
-    if not member or not member.guild:
+def _valid_name(name):
+    name = str(name or "").strip()
+
+    return (
+        3 <= len(name) <= 64
+        and bool(re.fullmatch(r"[А-Яа-яЁёA-Za-z -]+", name))
+    )
+
+
+def _valid_static(static):
+    return bool(re.fullmatch(r"\d{1,32}", str(static or "").strip()))
+
+
+async def _check_modal_target(interaction, member):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "Эта операция доступна только на сервере.",
+            ephemeral=True,
+        )
         return False
 
-    staff_role = _find_role(member.guild, "штаб")
+    if not _has_staff(interaction):
+        await interaction.response.send_message(
+            "У тебя больше нет доступа к кадровым действиям.",
+            ephemeral=True,
+        )
+        return False
 
-    return bool(
-        staff_role
-        and staff_role in member.roles
-    )
+    if member.id == interaction.user.id:
+        await interaction.response.send_message(
+            "Нельзя выполнять кадровые действия в отношении себя.",
+            ephemeral=True,
+        )
+        return False
+
+    if member.bot or member.guild_permissions.administrator:
+        await interaction.response.send_message(
+            "Кадровые действия в отношении этого участника запрещены.",
+            ephemeral=True,
+        )
+        return False
+
+    if _has_staff_for_member(member):
+        await interaction.response.send_message(
+            "Нельзя выполнять кадровые действия в отношении сотрудника Штаба.",
+            ephemeral=True,
+        )
+        return False
+
+    bot_member = interaction.guild.me
+
+    if (
+        bot_member is None
+        or member.top_role >= bot_member.top_role
+        or member.top_role >= interaction.user.top_role
+    ):
+        await interaction.response.send_message(
+            "Недостаточно прав или высоты роли для этого действия.",
+            ephemeral=True,
+        )
+        return False
+
+    return True
 
 
 class ReasonModal(BaseModal):
@@ -230,55 +323,31 @@ class ReasonModal(BaseModal):
         self.member = member
 
     async def on_submit(self, interaction):
-        if not _has_staff(interaction):
+        if self.member is not None:
+            if not await _check_modal_target(interaction, self.member):
+                return
+
+        elif not _has_staff(interaction):
             await interaction.response.send_message(
                 "У тебя больше нет доступа к кадровым действиям.",
                 ephemeral=True,
             )
             return
 
-        if self.member is not None:
-            if self.member.id == interaction.user.id:
-                await interaction.response.send_message(
-                    "Нельзя выполнять кадровые действия в отношении себя.",
-                    ephemeral=True,
-                )
-                return
+        reason = self.reason.value.strip()
 
-            if (
-                self.member.guild_permissions.administrator
-                or _has_staff_for_member(self.member)
-            ):
-                await interaction.response.send_message(
-                    "Нельзя выполнять кадровые действия в отношении этого участника.",
-                    ephemeral=True,
-                )
-                return
+        if len(reason) < 3:
+            await interaction.response.send_message(
+                "Причина должна содержать минимум 3 символа.",
+                ephemeral=True,
+            )
+            return
 
-            bot_member = interaction.guild.me
-
-            if (
-                bot_member is None
-                or self.member.top_role >= bot_member.top_role
-                or self.member.top_role >= interaction.user.top_role
-            ):
-                await interaction.response.send_message(
-                    "Недостаточно прав или высоты роли для этого действия.",
-                    ephemeral=True,
-                )
-                return
-
-        await self.callback(
-            interaction,
-            self.reason.value.strip(),
-        )
+        await self.callback(interaction, reason)
 
 
 def _quick_select(options, callback):
     view = BaseView(timeout=120)
-
-    async def pick(interaction):
-        await callback(interaction)
 
     select = ui.Select(
         placeholder="Выбери вариант...",
@@ -287,7 +356,7 @@ def _quick_select(options, callback):
         max_values=1,
     )
 
-    select.callback = pick
+    select.callback = callback
     view.add_item(select)
 
     return view
@@ -305,6 +374,9 @@ class EditCaseModal(BaseModal):
             str(member_id),
             {},
         )
+
+        if not isinstance(saved, dict):
+            saved = {}
 
         self.name_in = ui.TextInput(
             label="Имя Фамилия",
@@ -324,30 +396,22 @@ class EditCaseModal(BaseModal):
         self.add_item(self.static_in)
 
     async def on_submit(self, interaction):
-        if not _has_staff(interaction):
-            await interaction.response.send_message(
-                "У тебя больше нет доступа к личным делам.",
-                ephemeral=True,
-            )
-            return
-
-        if (
-            self.member.id == interaction.user.id
-            or self.member.guild_permissions.administrator
-            or _has_staff_for_member(self.member)
-        ):
-            await interaction.response.send_message(
-                "Редактирование этого личного дела запрещено.",
-                ephemeral=True,
-            )
+        if not await _check_modal_target(interaction, self.member):
             return
 
         name = self.name_in.value.strip()
         static = self.static_in.value.strip()
 
-        if not name or not static:
+        if not _valid_name(name):
             await interaction.response.send_message(
-                "Имя и статик не могут быть пустыми.",
+                "Укажи корректные имя и фамилию.",
+                ephemeral=True,
+            )
+            return
+
+        if not _valid_static(static):
+            await interaction.response.send_message(
+                "Статик должен содержать только цифры.",
                 ephemeral=True,
             )
             return
@@ -358,35 +422,63 @@ class EditCaseModal(BaseModal):
                 {},
             )
 
+            if not isinstance(rec, dict):
+                await interaction.response.send_message(
+                    "Некорректная запись личного дела.",
+                    ephemeral=True,
+                )
+                return
+
+            old_name = rec.get("name")
+            old_static = rec.get("static")
+
             rec["name"] = name
             rec["static"] = static
 
             try:
                 _save_data(_data)
+
             except Exception:
+                if old_name is None:
+                    rec.pop("name", None)
+                else:
+                    rec["name"] = old_name
+
+                if old_static is None:
+                    rec.pop("static", None)
+                else:
+                    rec["static"] = old_static
+
+                logger.exception(
+                    "Не удалось сохранить личное дело участника %s.",
+                    self.member_id,
+                )
+
                 await interaction.response.send_message(
                     "Не удалось сохранить личное дело.",
                     ephemeral=True,
                 )
                 return
 
-            if self.source_message.embeds:
+            if self.source_message and self.source_message.embeds:
                 emb = self.source_message.embeds[0]
 
                 for field in emb.fields:
                     if field.name == "Фамилия Имя":
                         field.value = name
-
                     elif field.name == "Статик":
                         field.value = static
 
                 try:
                     await self.source_message.edit(embed=emb)
                 except discord.HTTPException:
-                    pass
+                    logger.exception(
+                        "Не удалось обновить сообщение личного дела %s.",
+                        self.member_id,
+                    )
 
         await interaction.response.send_message(
-            "Личное дело обновлено ✅",
+            "Личное дело обновлено.",
             ephemeral=True,
         )
 
@@ -400,7 +492,6 @@ class PersonalCaseView(BaseView):
             return None
 
         footer = interaction.message.embeds[0].footer.text or ""
-
         match = re.search(r"ID:\s*(\d+)", footer)
 
         return int(match.group(1)) if match else None
@@ -441,19 +532,27 @@ class PersonalCaseView(BaseView):
         if member is None:
             try:
                 member = await interaction.guild.fetch_member(target_id)
+
             except discord.NotFound:
                 await interaction.response.send_message(
                     "Участник больше не находится на сервере.",
                     ephemeral=True,
                 )
                 return None
+
             except discord.Forbidden:
                 await interaction.response.send_message(
                     "Бот не может получить данные участника.",
                     ephemeral=True,
                 )
                 return None
+
             except discord.HTTPException:
+                logger.exception(
+                    "Ошибка получения участника %s.",
+                    target_id,
+                )
+
                 await interaction.response.send_message(
                     "Не удалось получить данные участника. Попробуй позже.",
                     ephemeral=True,
@@ -466,6 +565,9 @@ class PersonalCaseView(BaseView):
         return member
 
     def _rank_options(self, idx, direction):
+        if not _ranks:
+            return []
+
         if idx is None:
             idx = len(_ranks) - 1
 
@@ -476,7 +578,7 @@ class PersonalCaseView(BaseView):
 
         return [
             discord.SelectOption(
-                label=rank,
+                label=rank[:100],
                 value=rank,
             )
             for rank in options
@@ -515,11 +617,27 @@ class PersonalCaseView(BaseView):
 
             async def apply(inter, reason):
                 async with _get_lock(member.id):
-                    if not _has_staff(inter):
-                        return await inter.response.send_message(
-                            "Нет доступа к кадровым действиям.",
+                    if not await _check_modal_target(inter, member):
+                        return
+
+                    current_idx = _current_rank_idx(member)
+
+                    if current_idx is None:
+                        await inter.response.send_message(
+                            "Не удалось определить текущее звание участника.",
                             ephemeral=True,
                         )
+                        return
+
+                    selected_idx = _ranks.index(rank)
+
+                    if selected_idx >= current_idx:
+                        await inter.response.send_message(
+                            "Звание участника уже изменилось. "
+                            "Открой повышение заново.",
+                            ephemeral=True,
+                        )
+                        return
 
                     try:
                         await _set_rank(
@@ -527,30 +645,36 @@ class PersonalCaseView(BaseView):
                             rank,
                             f"Повышение: {inter.user}",
                         )
-                    except (RuntimeError, discord.HTTPException) as error:
-                        return await inter.response.send_message(
-                            f"Не удалось изменить звание: {error}",
+
+                    except Exception:
+                        logger.exception(
+                            "Не удалось повысить участника %s.",
+                            member.id,
+                        )
+
+                        await inter.response.send_message(
+                            "Не удалось изменить звание. "
+                            "Проверь права бота и настройки ролей.",
                             ephemeral=True,
                         )
+                        return
 
                     await inter.response.send_message(
                         f"{member.mention} повышен до «{rank}».",
                         ephemeral=True,
                     )
 
-                    asyncio.create_task(
-                        _audit(
-                            interaction.guild,
-                            "ПОВЫШЕНИЕ",
-                            inter.user,
-                            member,
-                            (
-                                f"{inter.user.mention} повысил "
-                                f"{member.mention} до звания **{rank}**"
-                            ),
-                            _get_static(member.id),
-                            reason,
-                        )
+                    await _audit(
+                        inter.guild,
+                        "ПОВЫШЕНИЕ",
+                        inter.user,
+                        member,
+                        (
+                            f"{inter.user.mention} повысил "
+                            f"{member.mention} до звания **{rank}**"
+                        ),
+                        _get_static(member.id),
+                        reason,
                     )
 
             await select_interaction.response.send_modal(
@@ -600,11 +724,27 @@ class PersonalCaseView(BaseView):
 
             async def apply(inter, reason):
                 async with _get_lock(member.id):
-                    if not _has_staff(inter):
-                        return await inter.response.send_message(
-                            "Нет доступа к кадровым действиям.",
+                    if not await _check_modal_target(inter, member):
+                        return
+
+                    current_idx = _current_rank_idx(member)
+
+                    if current_idx is None:
+                        await inter.response.send_message(
+                            "Не удалось определить текущее звание участника.",
                             ephemeral=True,
                         )
+                        return
+
+                    selected_idx = _ranks.index(rank)
+
+                    if selected_idx <= current_idx:
+                        await inter.response.send_message(
+                            "Звание участника уже изменилось. "
+                            "Открой понижение заново.",
+                            ephemeral=True,
+                        )
+                        return
 
                     try:
                         await _set_rank(
@@ -612,30 +752,36 @@ class PersonalCaseView(BaseView):
                             rank,
                             f"Понижение: {inter.user}",
                         )
-                    except (RuntimeError, discord.HTTPException) as error:
-                        return await inter.response.send_message(
-                            f"Не удалось изменить звание: {error}",
+
+                    except Exception:
+                        logger.exception(
+                            "Не удалось понизить участника %s.",
+                            member.id,
+                        )
+
+                        await inter.response.send_message(
+                            "Не удалось изменить звание. "
+                            "Проверь права бота и настройки ролей.",
                             ephemeral=True,
                         )
+                        return
 
                     await inter.response.send_message(
                         f"{member.mention} понижен до «{rank}».",
                         ephemeral=True,
                     )
 
-                    asyncio.create_task(
-                        _audit(
-                            interaction.guild,
-                            "ПОНИЖЕНИЕ",
-                            inter.user,
-                            member,
-                            (
-                                f"{inter.user.mention} понизил "
-                                f"{member.mention} до звания **{rank}**"
-                            ),
-                            _get_static(member.id),
-                            reason,
-                        )
+                    await _audit(
+                        inter.guild,
+                        "ПОНИЖЕНИЕ",
+                        inter.user,
+                        member,
+                        (
+                            f"{inter.user.mention} понизил "
+                            f"{member.mention} до звания **{rank}**"
+                        ),
+                        _get_static(member.id),
+                        reason,
                     )
 
             await select_interaction.response.send_modal(
@@ -665,11 +811,8 @@ class PersonalCaseView(BaseView):
 
         async def apply(inter, reason):
             async with _get_lock(member.id):
-                if not _has_staff(inter):
-                    return await inter.response.send_message(
-                        "Нет доступа к кадровым действиям.",
-                        ephemeral=True,
-                    )
+                if not await _check_modal_target(inter, member):
+                    return
 
                 rank_now = _current_rank(member)
 
@@ -678,7 +821,9 @@ class PersonalCaseView(BaseView):
                     or _clean_name(member)
                 )
 
-                if rank_now in _blacklist_ranks:
+                blacklisted = rank_now in (_blacklist_ranks or [])
+
+                if blacklisted:
                     nick = f"Уволен + ЧС | {name}"
                 else:
                     nick = f"Уволен | {name}"
@@ -699,64 +844,93 @@ class PersonalCaseView(BaseView):
                     ok = await _batch_edit(
                         member,
                         remove=remove,
-                        nick=nick,
+                        nick=nick[:32],
                         reason=f"Увольнение: {inter.user}",
                     )
-                except discord.HTTPException:
-                    ok = False
+
                 except Exception:
+                    logger.exception(
+                        "Ошибка увольнения участника %s.",
+                        member.id,
+                    )
                     ok = False
 
                 if not ok:
-                    return await inter.response.send_message(
+                    await inter.response.send_message(
                         "Не удалось уволить участника. "
                         "Проверь права бота и иерархию ролей.",
                         ephemeral=True,
                     )
+                    return
 
-                if rank_now in _blacklist_ranks:
+                blacklist_saved = True
+
+                if blacklisted:
                     try:
-                        _add_to_blacklist(member.id)
-                    except Exception:
-                        pass
+                        result = _add_to_blacklist(member.id)
 
-                await inter.response.send_message(
-                    f"{member.mention} уволен.",
-                    ephemeral=True,
-                )
+                        if result is False:
+                            blacklist_saved = False
+
+                    except Exception:
+                        logger.exception(
+                            "Ошибка внесения участника %s в ЧС.",
+                            member.id,
+                        )
+                        blacklist_saved = False
+
+                    if not blacklist_saved:
+                        logger.critical(
+                            "Участник %s уволен, но запись в ЧС не сохранена.",
+                            member.id,
+                        )
 
                 extra_fields = [
-                    ("Тип", "Личное дело")
+                    ("Тип", "Личное дело"),
                 ]
 
-                if rank_now in _blacklist_ranks:
+                if blacklisted:
                     extra_fields.append(
                         (
                             "Чёрный список",
-                            "Занесён за непрохождение академии",
+                            (
+                                "Занесён за непрохождение академии"
+                                if blacklist_saved
+                                else "ОШИБКА: не удалось сохранить запись в ЧС"
+                            ),
                         )
                     )
 
-                    asyncio.create_task(
-                        _blacklist_log(
+                    if blacklist_saved:
+                        await _blacklist_log(
                             inter.guild,
                             name,
                             _get_static(member.id),
                         )
-                    )
 
-                asyncio.create_task(
-                    _audit(
-                        inter.guild,
-                        "УВОЛЬНЕНИЕ",
-                        inter.user,
-                        member,
-                        f"{inter.user.mention} уволил {member.mention}",
-                        _get_static(member.id),
-                        reason,
-                        extra_fields=extra_fields,
-                    )
+                await _audit(
+                    inter.guild,
+                    "УВОЛЬНЕНИЕ",
+                    inter.user,
+                    member,
+                    f"{inter.user.mention} уволил {member.mention}",
+                    _get_static(member.id),
+                    reason,
+                    extra_fields=extra_fields,
                 )
+
+                if blacklisted and not blacklist_saved:
+                    await inter.response.send_message(
+                        f"{member.mention} уволен, но не удалось внести "
+                        "его в ЧС. Необходимо вручную проверить запись "
+                        "в хранилище.",
+                        ephemeral=True,
+                    )
+                else:
+                    await inter.response.send_message(
+                        f"{member.mention} уволен.",
+                        ephemeral=True,
+                    )
 
         await interaction.response.send_modal(
             ReasonModal(
@@ -808,7 +982,7 @@ class PersonalCaseView(BaseView):
                 return
 
             new_role = _find_role(
-                interaction.guild,
+                select_interaction.guild,
                 unit_key,
             )
 
@@ -819,19 +993,22 @@ class PersonalCaseView(BaseView):
                 )
                 return
 
-            old_role = _current_unit_role(member)
-
             async def apply(inter, reason):
                 async with _get_lock(member.id):
-                    if not _has_staff(inter):
-                        return await inter.response.send_message(
-                            "Нет доступа к кадровым действиям.",
-                            ephemeral=True,
-                        )
+                    if not await _check_modal_target(inter, member):
+                        return
+
+                    old_unit_key = _current_unit_role(member)
+
+                    old_role = (
+                        _find_role(inter.guild, old_unit_key)
+                        if old_unit_key
+                        else None
+                    )
 
                     remove = (
                         [old_role]
-                        if old_role and old_role in member.roles
+                        if old_role is not None and old_role in member.roles
                         else []
                     )
 
@@ -840,46 +1017,48 @@ class PersonalCaseView(BaseView):
                             member,
                             add=[new_role],
                             remove=remove,
-                            nick=_unit_nick(member, unit_key),
+                            nick=_unit_nick(member, unit_key)[:32],
                             reason=f"Подразделение: {inter.user}",
                         )
-                    except discord.HTTPException:
-                        ok = False
+
                     except Exception:
+                        logger.exception(
+                            "Ошибка смены подразделения участника %s.",
+                            member.id,
+                        )
                         ok = False
 
                     if not ok:
-                        return await inter.response.send_message(
+                        await inter.response.send_message(
                             "Не удалось изменить подразделение. "
                             "Проверь права бота и иерархию ролей.",
                             ephemeral=True,
                         )
+                        return
 
                     await inter.response.send_message(
                         f"{member.mention} → {new_role.name}",
                         ephemeral=True,
                     )
 
-                    asyncio.create_task(
-                        _audit(
-                            interaction.guild,
-                            "ПОДРАЗДЕЛЕНИЕ",
-                            inter.user,
-                            member,
+                    await _audit(
+                        inter.guild,
+                        "ПОДРАЗДЕЛЕНИЕ",
+                        inter.user,
+                        member,
+                        (
+                            f"{inter.user.mention} перевёл "
+                            f"{member.mention} в подразделение "
+                            f"**{new_role.name}**"
+                        ),
+                        _get_static(member.id),
+                        reason,
+                        extra_fields=[
                             (
-                                f"{inter.user.mention} перевёл "
-                                f"{member.mention} в подразделение "
-                                f"**{new_role.name}**"
-                            ),
-                            _get_static(member.id),
-                            reason,
-                            extra_fields=[
-                                (
-                                    "Префикс ника",
-                                    f"`{_units[unit_key]}`",
-                                )
-                            ],
-                        )
+                                "Префикс ника",
+                                f"`{_units[unit_key]}`",
+                            )
+                        ],
                     )
 
             await select_interaction.response.send_modal(
@@ -922,7 +1101,7 @@ class PersonalCaseView(BaseView):
         custom_id="ld_hide",
     )
     async def hide(self, interaction, _):
-        if not _has_staff(interaction):
+        if interaction.guild is None or not _has_staff(interaction):
             await interaction.response.send_message(
                 "Доступно только Штабу бригады.",
                 ephemeral=True,
@@ -950,6 +1129,20 @@ async def personal_case_impl(
     if not _has_staff(interaction):
         await interaction.response.send_message(
             "Просматривать личные дела может только Штаб бригады.",
+            ephemeral=True,
+        )
+        return
+
+    if member.guild.id != interaction.guild.id:
+        await interaction.response.send_message(
+            "Участник не относится к этому серверу.",
+            ephemeral=True,
+        )
+        return
+
+    if member.bot:
+        await interaction.response.send_message(
+            "Личное дело бота недоступно.",
             ephemeral=True,
         )
         return

@@ -1,7 +1,8 @@
 
 import asyncio
 import logging
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 
 import discord
 from discord import ui
@@ -22,8 +23,16 @@ _batch_edit = None
 _mark_decided = None
 _msk = None
 
+_data = None
+_save_data = None
+_is_blacklisted = None
+
 _decision_locks = {}
+_submission_locks = {}
 _decided_messages = set()
+
+VACATION_COOLDOWN = 60
+PENDING_TIMEOUT = 24 * 60 * 60
 
 
 def configure_vacation(
@@ -37,11 +46,15 @@ def configure_vacation(
     batch_edit,
     mark_decided,
     msk,
+    data=None,
+    save_data=None,
+    is_blacklisted=None,
 ):
     global _get_saved_name, _clean_name, _get_static
     global _post_panel, _vacation_panel_embed
     global _staff_check, _parse_footer, _batch_edit
     global _mark_decided, _msk
+    global _data, _save_data, _is_blacklisted
 
     _get_saved_name = get_saved_name
     _clean_name = clean_name
@@ -54,13 +67,67 @@ def configure_vacation(
     _mark_decided = mark_decided
     _msk = msk
 
+    _data = data
+    _save_data = save_data
+    _is_blacklisted = is_blacklisted
 
-def _get_decision_lock(message_id):
-    lock = _decision_locks.get(message_id)
+
+def _storage_ready():
+    return isinstance(_data, dict) and callable(_save_data)
+
+
+def _save():
+    if not _storage_ready():
+        logger.error(
+            "Хранилище отпусков не подключено. "
+            "Проверь configure_vacation в main.py."
+        )
+        return False
+
+    try:
+        _save_data(_data)
+        return True
+    except Exception:
+        logger.exception("Не удалось сохранить данные отпусков.")
+        return False
+
+
+def _get_requests():
+    if not isinstance(_data, dict):
+        return {}
+
+    requests = _data.setdefault("vacation_requests", {})
+
+    if not isinstance(requests, dict):
+        logger.error("Некорректный формат vacation_requests.")
+        requests = {}
+        _data["vacation_requests"] = requests
+
+    return requests
+
+
+def _get_decisions():
+    if not isinstance(_data, dict):
+        return {}
+
+    decisions = _data.setdefault("vacation_decisions", {})
+
+    if not isinstance(decisions, dict):
+        logger.error("Некорректный формат vacation_decisions.")
+        decisions = {}
+        _data["vacation_decisions"] = decisions
+
+    return decisions
+
+
+def _get_lock(lock_dict, key):
+    key = int(key)
+
+    lock = lock_dict.get(key)
 
     if lock is None:
         lock = asyncio.Lock()
-        _decision_locks[message_id] = lock
+        lock_dict[key] = lock
 
     return lock
 
@@ -69,8 +136,33 @@ def _clean(value):
     return str(value or "").strip()
 
 
+def _check_blacklist(user_id):
+    if not callable(_is_blacklisted):
+        logger.error(
+            "Проверка ЧС не подключена к vacation.py. "
+            "Отправка заявки заблокирована."
+        )
+        return True
+
+    try:
+        return bool(_is_blacklisted(user_id))
+    except Exception:
+        logger.exception(
+            "Ошибка проверки ЧС пользователя %s.",
+            user_id,
+        )
+        return True
+
+
+def _is_persistently_decided(message_id):
+    return str(message_id) in _get_decisions()
+
+
 def _is_decided(message):
     if message.id in _decided_messages:
+        return True
+
+    if _is_persistently_decided(message.id):
         return True
 
     if not message.embeds:
@@ -81,14 +173,96 @@ def _is_decided(message):
     if "Рассмотрел -" in description:
         return True
 
-    # После обработки кнопки удаляются общей функцией mark_decided.
     if not message.components:
         return True
 
     return False
 
 
+def _reserve_request(user_id):
+    requests = _get_requests()
+    user_key = str(user_id)
+    now = time.time()
+
+    record = requests.get(user_key)
+
+    if isinstance(record, dict):
+        status = record.get("status")
+        created_at = float(record.get("created_at", 0) or 0)
+        last_submission = float(
+            record.get("last_submission", 0) or 0
+        )
+
+        if status in ("pending", "processing"):
+            if now - created_at < PENDING_TIMEOUT:
+                return (
+                    False,
+                    "У тебя уже есть необработанная заявка на отпуск.",
+                )
+
+            requests.pop(user_key, None)
+    else:
+        last_submission = 0
+
+    remaining = VACATION_COOLDOWN - (now - last_submission)
+
+    if remaining > 0:
+        return (
+            False,
+            f"Повторную заявку можно отправить через "
+            f"{int(remaining) + 1} сек.",
+        )
+
+    requests[user_key] = {
+        "status": "pending",
+        "created_at": now,
+        "last_submission": now,
+        "message_id": None,
+    }
+
+    if not _save():
+        requests.pop(user_key, None)
+        return False, "Не удалось сохранить заявку. Попробуй позже."
+
+    return True, None
+
+
+def _release_failed_request(user_id):
+    requests = _get_requests()
+    requests.pop(str(user_id), None)
+    _save()
+
+
+def _set_request_message(user_id, message_id):
+    record = _get_requests().get(str(user_id))
+
+    if not isinstance(record, dict):
+        logger.error(
+            "Не найдена запись заявки на отпуск пользователя %s.",
+            user_id,
+        )
+        return False
+
+    record["message_id"] = int(message_id)
+    return _save()
+
+
+def _batch_edit_success(result):
+    """
+    В main.py batch_edit возвращает (roles_ok, nick_ok).
+    Для отпуска важно успешное изменение ника.
+    """
+    if isinstance(result, tuple):
+        return len(result) >= 2 and bool(result[1])
+
+    return bool(result)
+
+
 async def _safe_post_panel(channel):
+    if not callable(_post_panel):
+        logger.error("Функция публикации панели отпусков не настроена.")
+        return
+
     try:
         await _post_panel(
             channel,
@@ -136,21 +310,52 @@ class VacationModal(BaseModal):
         period = _clean(self.children[0].value)
         reason = _clean(self.children[1].value)
 
-        if len(period) < 3:
+        if not 3 <= len(period) <= 64:
             await interaction.response.send_message(
-                "Укажи период отпуска.",
+                "Укажи корректный период отпуска.",
                 ephemeral=True,
             )
             return
 
-        if len(reason) < 3:
+        if not 3 <= len(reason) <= 200:
             await interaction.response.send_message(
-                "Укажи причину отпуска.",
+                "Укажи причину отпуска длиной от 3 до 200 символов.",
+                ephemeral=True,
+            )
+            return
+
+        if not all(
+            callable(function)
+            for function in (
+                _get_saved_name,
+                _clean_name,
+                _get_static,
+                _post_panel,
+            )
+        ):
+            await interaction.response.send_message(
+                "Система отпусков временно недоступна.",
+                ephemeral=True,
+            )
+            return
+
+        if not _storage_ready():
+            await interaction.response.send_message(
+                "Хранилище отпусков не настроено. "
+                "Обратись к администратору бота.",
                 ephemeral=True,
             )
             return
 
         user = interaction.user
+
+        if _check_blacklist(user.id):
+            await interaction.response.send_message(
+                "Пользователи из чёрного списка не могут "
+                "отправлять заявки на отпуск.",
+                ephemeral=True,
+            )
+            return
 
         try:
             saved_name = _get_saved_name(user.id)
@@ -168,80 +373,119 @@ class VacationModal(BaseModal):
             )
             return
 
-        emb = discord.Embed(
-            title="🏖 Запрос отпуска",
-            description=f"Запрос отпуска от {user.mention}",
-            color=discord.Color.gold(),
-            timestamp=datetime.now(_msk),
-        )
-
-        emb.set_author(
-            name=user.display_name,
-            icon_url=user.display_avatar.url,
-        )
-
-        emb.add_field(
-            name="Имя Фамилия",
-            value=str(name)[:1024],
-            inline=False,
-        )
-
-        emb.add_field(
-            name="Статик",
-            value=str(static)[:1024],
-            inline=False,
-        )
-
-        emb.add_field(
-            name="Отпуск",
-            value=period[:1024],
-            inline=False,
-        )
-
-        emb.add_field(
-            name="Причина",
-            value=reason[:1024],
-            inline=False,
-        )
-
-        emb.set_footer(
-            text=f"ID заявителя: {user.id} • Тип: ОТПУСК"
-        )
-
         await interaction.response.defer(ephemeral=True)
 
-        try:
-            await interaction.channel.send(
-                content=user.mention,
-                embed=emb,
-                view=VacationDecideView(),
+        async with _get_lock(_submission_locks, user.id):
+            if _check_blacklist(user.id):
+                await interaction.followup.send(
+                    "Ты находишься в чёрном списке. "
+                    "Отправка заявки запрещена.",
+                    ephemeral=True,
+                )
+                return
+
+            reserved, error_text = _reserve_request(user.id)
+
+            if not reserved:
+                await interaction.followup.send(
+                    error_text,
+                    ephemeral=True,
+                )
+                return
+
+            timestamp = (
+                datetime.now(_msk)
+                if _msk is not None
+                else datetime.now(timezone.utc)
             )
-        except discord.Forbidden:
+
+            emb = discord.Embed(
+                title="🏖 Запрос отпуска",
+                description=f"Запрос отпуска от {user.mention}",
+                color=discord.Color.gold(),
+                timestamp=timestamp,
+            )
+
+            emb.set_author(
+                name=user.display_name,
+                icon_url=user.display_avatar.url,
+            )
+
+            emb.add_field(
+                name="Имя Фамилия",
+                value=str(name)[:1024] or "Не указано",
+                inline=False,
+            )
+
+            emb.add_field(
+                name="Статик",
+                value=str(static)[:1024] or "Не указан",
+                inline=False,
+            )
+
+            emb.add_field(
+                name="Отпуск",
+                value=period,
+                inline=False,
+            )
+
+            emb.add_field(
+                name="Причина",
+                value=reason,
+                inline=False,
+            )
+
+            emb.set_footer(
+                text=f"ID заявителя: {user.id} • Тип: ОТПУСК"
+            )
+
+            try:
+                message = await interaction.channel.send(
+                    embed=emb,
+                    view=VacationDecideView(),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+
+            except discord.Forbidden:
+                _release_failed_request(user.id)
+
+                await interaction.followup.send(
+                    "Бот не может отправить запрос. "
+                    "Проверь права на отправку сообщений и "
+                    "встраивание ссылок.",
+                    ephemeral=True,
+                )
+                return
+
+            except discord.HTTPException:
+                _release_failed_request(user.id)
+
+                logger.exception(
+                    "Ошибка публикации запроса отпуска от участника %s",
+                    user.id,
+                )
+
+                await interaction.followup.send(
+                    "Не удалось отправить запрос. Попробуй позже.",
+                    ephemeral=True,
+                )
+                return
+
+            if not _set_request_message(user.id, message.id):
+                logger.critical(
+                    "Заявка на отпуск %s опубликована, "
+                    "но ID сообщения не удалось сохранить.",
+                    message.id,
+                )
+
             await interaction.followup.send(
-                "Бот не может отправить запрос. "
-                "Проверь права на отправку сообщений и встраивание ссылок.",
+                "Запрос на отпуск отправлен на рассмотрение!",
                 ephemeral=True,
             )
-            return
-        except discord.HTTPException:
-            logger.exception(
-                "Ошибка публикации запроса отпуска от участника %s",
-                user.id,
-            )
-            await interaction.followup.send(
-                "Не удалось отправить запрос. Попробуй позже.",
-                ephemeral=True,
-            )
-            return
 
-        await interaction.followup.send(
-            "Запрос на отпуск отправлен на рассмотрение!",
-            ephemeral=True,
-        )
-
-        asyncio.create_task(
-            _safe_post_panel(interaction.channel)
-        )
+            asyncio.create_task(
+                _safe_post_panel(interaction.channel)
+            )
 
 
 class VacationPanelView(BaseView):
@@ -270,6 +514,13 @@ class VacationDecideView(BaseView):
             )
             return None
 
+        if not callable(_staff_check):
+            await interaction.response.send_message(
+                "Проверка прав временно недоступна.",
+                ephemeral=True,
+            )
+            return None
+
         try:
             allowed = await _staff_check(interaction)
         except Exception:
@@ -285,6 +536,11 @@ class VacationDecideView(BaseView):
             return None
 
         if not allowed:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "У тебя нет прав для рассмотрения заявок.",
+                    ephemeral=True,
+                )
             return None
 
         try:
@@ -326,13 +582,69 @@ class VacationDecideView(BaseView):
         if applicant_id is None:
             return
 
-        message = interaction.message
-        message_id = message.id
+        message_id = interaction.message.id
 
-        async with _get_decision_lock(message_id):
+        async with _get_lock(_decision_locks, message_id):
+            try:
+                message = await interaction.channel.fetch_message(
+                    message_id
+                )
+            except discord.NotFound:
+                await interaction.response.send_message(
+                    "Сообщение с заявкой не найдено.",
+                    ephemeral=True,
+                )
+                return
+            except discord.Forbidden:
+                await interaction.response.send_message(
+                    "У бота нет доступа к сообщению заявки.",
+                    ephemeral=True,
+                )
+                return
+            except discord.HTTPException:
+                logger.exception(
+                    "Не удалось проверить сообщение отпуска %s",
+                    message_id,
+                )
+                await interaction.response.send_message(
+                    "Не удалось проверить состояние заявки.",
+                    ephemeral=True,
+                )
+                return
+
             if _is_decided(message):
                 await interaction.response.send_message(
                     "Этот запрос уже был обработан.",
+                    ephemeral=True,
+                )
+                return
+
+            if not _storage_ready():
+                await interaction.response.send_message(
+                    "Хранилище решений не настроено. "
+                    "Обработка заявки заблокирована.",
+                    ephemeral=True,
+                )
+                return
+
+            decisions = _get_decisions()
+            message_key = str(message_id)
+
+            # Сначала фиксируем начало обработки на диске.
+            decisions[message_key] = {
+                "status": "processing",
+                "applicant_id": int(applicant_id),
+                "moderator_id": int(interaction.user.id),
+                "result": emoji,
+                "created_at": time.time(),
+            }
+
+            if not _save():
+                decisions.pop(message_key, None)
+
+                await interaction.response.send_message(
+                    "Не удалось сохранить решение. "
+                    "Заявка не была обработана.",
                     ephemeral=True,
                 )
                 return
@@ -346,23 +658,33 @@ class VacationDecideView(BaseView):
                         or await interaction.guild.fetch_member(applicant_id)
                     )
                 except discord.NotFound:
+                    decisions.pop(message_key, None)
+                    _save()
+
                     await interaction.followup.send(
                         "Заявитель больше не состоит на сервере. "
-                        "Запрос не был одобрен.",
+                        "Заявка не была одобрена.",
                         ephemeral=True,
                     )
                     return
                 except discord.Forbidden:
+                    decisions.pop(message_key, None)
+                    _save()
+
                     await interaction.followup.send(
                         "Бот не может получить данные заявителя.",
                         ephemeral=True,
                     )
                     return
                 except discord.HTTPException:
+                    decisions.pop(message_key, None)
+                    _save()
+
                     logger.exception(
                         "Не удалось получить заявителя %s",
                         applicant_id,
                     )
+
                     await interaction.followup.send(
                         "Не удалось получить участника сервера. "
                         "Попробуй позже.",
@@ -370,69 +692,90 @@ class VacationDecideView(BaseView):
                     )
                     return
 
-                name = (
-                    _get_saved_name(applicant_id)
-                    or _clean_name(member)
-                )
+                if member.bot:
+                    decisions.pop(message_key, None)
+                    _save()
+
+                    await interaction.followup.send(
+                        "Нельзя оформить отпуск для бота.",
+                        ephemeral=True,
+                    )
+                    return
+
+                if _check_blacklist(applicant_id):
+                    decisions.pop(message_key, None)
+                    _save()
+
+                    await interaction.followup.send(
+                        "Заявитель находится в чёрном списке. "
+                        "Одобрение запрещено.",
+                        ephemeral=True,
+                    )
+                    return
+
+                try:
+                    saved_name = _get_saved_name(applicant_id)
+                    name = saved_name or _clean_name(member)
+                except Exception:
+                    decisions.pop(message_key, None)
+                    _save()
+
+                    logger.exception(
+                        "Не удалось получить имя заявителя %s",
+                        applicant_id,
+                    )
+
+                    await interaction.followup.send(
+                        "Не удалось получить кадровые данные заявителя.",
+                        ephemeral=True,
+                    )
+                    return
+
                 nickname = f"Отпуск | {name}"[:32]
 
                 try:
-                    success = await _batch_edit(
+                    edit_result = await _batch_edit(
                         member,
                         nick=nickname,
                         reason=f"Одобрение отпуска: {interaction.user}",
                     )
-                except (discord.Forbidden, discord.HTTPException):
+                    success = _batch_edit_success(edit_result)
+                except Exception:
                     logger.exception(
                         "Не удалось установить ник при одобрении отпуска %s",
                         applicant_id,
                     )
                     success = False
-                except Exception:
-                    logger.exception(
-                        "Неожиданная ошибка при изменении ника %s",
-                        applicant_id,
-                    )
-                    success = False
 
                 if not success:
+                    decisions.pop(message_key, None)
+                    _save()
+
                     await interaction.followup.send(
                         "Не удалось изменить ник участника. "
                         "Проверь иерархию ролей и права бота. "
-                        "Запрос оставлен без решения.",
+                        "Заявка оставлена без решения.",
                         ephemeral=True,
                     )
                     return
-
-                # Изменение ника уже произошло. Блокируем повторное
-                # выполнение даже в случае ошибки обновления сообщения.
-                _decided_messages.add(message_id)
 
             try:
                 result = await _mark_decided(
                     interaction,
                     emoji,
                 )
-            except (discord.Forbidden, discord.HTTPException):
-                logger.exception(
-                    "Не удалось обновить сообщение запроса отпуска %s",
-                    message_id,
-                )
-                await interaction.followup.send(
-                    "Не удалось обновить сообщение с решением. "
-                    "Повторное действие заблокировано в текущем сеансе. "
-                    "Проверь сообщение и права бота.",
-                    ephemeral=True,
-                )
-                return
             except Exception:
                 logger.exception(
-                    "Неожиданная ошибка завершения запроса отпуска %s",
+                    "Не удалось завершить запрос отпуска %s",
                     message_id,
                 )
+
+                # Оставляем processing в хранилище:
+                # действие с ником могло уже выполниться.
                 await interaction.followup.send(
-                    "Произошла ошибка при завершении запроса. "
-                    "Повторное действие заблокировано в текущем сеансе.",
+                    "Не удалось обновить сообщение с решением. "
+                    "Заявка заблокирована от повторной обработки; "
+                    "проверь её вручную.",
                     ephemeral=True,
                 )
                 return
@@ -440,10 +783,35 @@ class VacationDecideView(BaseView):
             if result is False:
                 await interaction.followup.send(
                     "Не удалось завершить обработку запроса. "
-                    "Проверь сообщение и права бота.",
+                    "Заявка заблокирована от повторной обработки; "
+                    "проверь её вручную.",
                     ephemeral=True,
                 )
                 return
+
+            decisions[message_key]["status"] = (
+                "approved" if emoji == "✅" else "denied"
+            )
+            decisions[message_key]["decided_at"] = time.time()
+
+            requests = _get_requests()
+            request_record = requests.get(str(applicant_id))
+
+            if (
+                isinstance(request_record, dict)
+                and request_record.get("message_id") == message_id
+            ):
+                request_record["status"] = (
+                    "approved" if emoji == "✅" else "denied"
+                )
+                request_record["decided_at"] = time.time()
+                request_record["moderator_id"] = int(interaction.user.id)
+
+            if not _save():
+                logger.critical(
+                    "Не удалось сохранить итоговое решение по отпуску %s.",
+                    message_id,
+                )
 
             _decided_messages.add(message_id)
 

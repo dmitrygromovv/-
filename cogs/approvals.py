@@ -1,7 +1,7 @@
 
 import asyncio
-import re
 import logging
+import re
 
 import discord
 
@@ -18,6 +18,7 @@ _find_role = None
 _batch_edit = None
 _now_date = None
 _audit_send = None
+_blacklist_checker = None
 
 _decision_locks = {}
 
@@ -31,9 +32,11 @@ def configure_approvals(
     batch_edit,
     now_date,
     audit_send,
+    is_blacklisted=None,
 ):
     global _data, _save_data, _has_staff, _get_field
     global _find_role, _batch_edit, _now_date, _audit_send
+    global _blacklist_checker
 
     _data = data
     _save_data = save_data
@@ -43,9 +46,12 @@ def configure_approvals(
     _batch_edit = batch_edit
     _now_date = now_date
     _audit_send = audit_send
+    _blacklist_checker = is_blacklisted
 
 
 def _get_lock(message_id):
+    message_id = str(message_id)
+
     if message_id not in _decision_locks:
         _decision_locks[message_id] = asyncio.Lock()
 
@@ -62,6 +68,18 @@ def _get_decisions():
         raise RuntimeError("Некорректное хранилище решений заявок.")
 
     return decisions
+
+
+def _get_pending_applications():
+    if not isinstance(_data, dict):
+        raise RuntimeError("Хранилище данных не настроено.")
+
+    pending = _data.setdefault("pending_applications", {})
+
+    if not isinstance(pending, dict):
+        raise RuntimeError("Некорректное хранилище ожидающих заявок.")
+
+    return pending
 
 
 def _parse_application(message):
@@ -111,15 +129,70 @@ def _save_decision(
 ):
     decisions = _get_decisions()
 
-    decisions[str(message_id)] = {
+    key = str(message_id)
+
+    decisions[key] = {
         "status": status,
-        "moderator_id": moderator_id,
-        "applicant_id": applicant_id,
+        "moderator_id": str(moderator_id),
+        "applicant_id": str(applicant_id),
         "type": app_type,
         "date": _now_date(),
     }
 
+    # Удаляем ожидающую заявку только после окончательного решения.
+    if status in ("approved", "denied"):
+        pending = _get_pending_applications()
+        applicant_key = str(applicant_id)
+        entry = pending.get(applicant_key)
+
+        if isinstance(entry, dict):
+            pending_message_id = entry.get("message_id")
+
+            if str(pending_message_id) == key:
+                pending.pop(applicant_key, None)
+
     _save_data(_data)
+
+
+def _is_blacklisted(user_id):
+    if not callable(_blacklist_checker):
+        logger.error(
+            "Проверка ЧС не подключена к approvals.py."
+        )
+        return True
+
+    try:
+        return bool(_blacklist_checker(user_id))
+
+    except Exception:
+        logger.exception(
+            "Не удалось проверить ЧС пользователя %s.",
+            user_id,
+        )
+        return True
+
+
+def _is_protected_target(member):
+    if member.guild_permissions.administrator:
+        return True
+
+    try:
+        staff_role = _find_role(
+            member.guild,
+            "штаб бригады",
+        )
+
+        if staff_role and staff_role in member.roles:
+            return True
+
+    except Exception:
+        logger.exception(
+            "Не удалось проверить защищённые роли участника %s.",
+            member.id,
+        )
+        return True
+
+    return False
 
 
 async def _finish(interaction, mark, text):
@@ -190,7 +263,25 @@ class ApproveView(BaseView):
             )
             return False
 
-        if not _has_staff(interaction):
+        if not callable(_has_staff):
+            logger.error("Проверка прав Штаба не настроена.")
+
+            await interaction.response.send_message(
+                "Система проверки прав временно недоступна.",
+                ephemeral=True,
+            )
+            return False
+
+        try:
+            allowed = _has_staff(interaction)
+        except Exception:
+            logger.exception(
+                "Ошибка проверки прав пользователя %s.",
+                interaction.user.id,
+            )
+            allowed = False
+
+        if not allowed:
             await interaction.response.send_message(
                 "Одобрять и отклонять заявки может только Штаб бригады.",
                 ephemeral=True,
@@ -207,6 +298,13 @@ class ApproveView(BaseView):
         embed,
     ):
         guild = interaction.guild
+
+        # Проверяем ЧС непосредственно перед выдачей ролей.
+        if _is_blacklisted(applicant_id):
+            return False, (
+                "Заявитель находится в чёрном списке. "
+                "Выдача ролей запрещена."
+            )
 
         try:
             member = (
@@ -228,7 +326,28 @@ class ApproveView(BaseView):
                 "Ошибка получения участника %s.",
                 applicant_id,
             )
-            return False, "Не удалось получить данные заявителя. Попробуй позже."
+            return False, (
+                "Не удалось получить данные заявителя. Попробуй позже."
+            )
+
+        if member.bot:
+            return False, "Нельзя одобрить заявку от имени бота."
+
+        if _is_protected_target(member):
+            return False, (
+                "Нельзя изменять роли администратора или сотрудника Штаба."
+            )
+
+        moderator = interaction.user
+
+        if member.id == moderator.id:
+            return False, "Нельзя одобрять собственную заявку."
+
+        if member.top_role >= moderator.top_role:
+            return False, (
+                "Нельзя одобрить заявку участника с равной "
+                "или более высокой ролью."
+            )
 
         name = (
             _get_field(embed, "Имя Фамилия")
@@ -310,8 +429,8 @@ class ApproveView(BaseView):
             success = await _batch_edit(
                 member,
                 add=roles,
-                nick=nick,
-                reason=f"Одобрено {interaction.user}",
+                nick=str(nick)[:32],
+                reason=f"Одобрено {moderator}",
             )
 
         except discord.Forbidden:
@@ -382,16 +501,16 @@ class ApproveView(BaseView):
                 "Проверь хранилище вручную."
             )
 
-        # Кадровый аудит для приёма в ВС РФ и УКМБ.
+        # Кадровый аудит для ВС РФ и УКМБ.
         if app_type in ("ВС РФ", "УКМБ"):
             try:
                 audit_ok = await _audit_send(
                     guild,
                     "ТРУДОУСТРОЙСТВО",
-                    interaction.user,
+                    moderator,
                     member,
                     (
-                        f"{interaction.user.mention} "
+                        f"{moderator.mention} "
                         f"принял {member.mention} на службу"
                     ),
                     static,
@@ -415,9 +534,6 @@ class ApproveView(BaseView):
 
         return True, f"Заявка одобрена: {member.mention}"
 
-    async def _process_denial(self, interaction):
-        return True, "Заявка отклонена."
-
     @discord.ui.button(
         label="Одобрить",
         style=discord.ButtonStyle.success,
@@ -437,11 +553,11 @@ class ApproveView(BaseView):
             )
             return
 
-        message_id = message.id
+        message_id = str(message.id)
 
         async with _get_lock(message_id):
             decisions = _get_decisions()
-            existing = decisions.get(str(message_id))
+            existing = decisions.get(message_id)
 
             if existing:
                 await interaction.response.send_message(
@@ -469,7 +585,6 @@ class ApproveView(BaseView):
 
             await interaction.response.defer(ephemeral=True)
 
-            # Сначала фиксируем начало обработки.
             try:
                 _save_decision(
                     message_id,
@@ -514,8 +629,6 @@ class ApproveView(BaseView):
                 return
 
             if not success:
-                # Не возвращаем заявку в pending автоматически:
-                # это исключает повторную выдачу ролей после частичного сбоя.
                 await interaction.followup.send(
                     result_message,
                     ephemeral=True,
@@ -574,12 +687,11 @@ class ApproveView(BaseView):
             )
             return
 
-        message_id = message.id
+        message_id = str(message.id)
 
         async with _get_lock(message_id):
             decisions = _get_decisions()
-
-            existing = decisions.get(str(message_id))
+            existing = decisions.get(message_id)
 
             if existing:
                 await interaction.response.send_message(

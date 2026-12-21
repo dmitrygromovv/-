@@ -27,7 +27,7 @@ def setup_logger():
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
-    # Не добавляем обработчики повторно при повторной инициализации.
+    # Если логгер уже настроен, не создаём дублирующие обработчики.
     if logger.handlers:
         return logger
 
@@ -35,6 +35,9 @@ def setup_logger():
         "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+
+    file_handler = None
+    console_handler = None
 
     try:
         file_handler = RotatingFileHandler(
@@ -48,18 +51,26 @@ def setup_logger():
         file_handler.setLevel(logging.INFO)
         file_handler.setFormatter(formatter)
 
+        console_handler = logging.StreamHandler()
+        console_handler.setLevel(logging.INFO)
+        console_handler.setFormatter(formatter)
+
+        logger.addHandler(file_handler)
+        logger.addHandler(console_handler)
+
+        logger.info("Система логирования инициализирована.")
+
+        return logger
+
     except OSError as error:
+        if file_handler is not None:
+            file_handler.close()
+
+        if console_handler is not None:
+            console_handler.close()
+
+        logger.handlers.clear()
+
         raise RuntimeError(
             f"Не удалось настроить файл логов: {log_dir / 'bot.log'}"
         ) from error
-
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.INFO)
-    console_handler.setFormatter(formatter)
-
-    logger.addHandler(file_handler)
-    logger.addHandler(console_handler)
-
-    logger.info("Система логирования инициализирована.")
-
-    return logger

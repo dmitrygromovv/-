@@ -5,7 +5,10 @@ def _get_static_entry(data, user_id: int):
 
     try:
         user_id = int(user_id)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if user_id <= 0:
         return None
 
     statics = data.get("statics")

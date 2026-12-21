@@ -13,7 +13,6 @@ logger = None
 
 _storage_lock = threading.RLock()
 
-# Сколько обычных резервных копий хранить.
 BACKUP_LIMIT = 30
 
 
@@ -52,9 +51,7 @@ def _create_backup(source_file, prefix="data_backup"):
     backup_dir = _backup_directory()
     os.makedirs(backup_dir, exist_ok=True)
 
-    timestamp = datetime.now().strftime(
-        "%Y%m%d_%H%M%S_%f"
-    )
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
     backup_file = os.path.join(
         backup_dir,
@@ -90,10 +87,7 @@ def _create_backup(source_file, prefix="data_backup"):
 
 
 def _prune_backups():
-    """
-    Удаляет старые обычные резервные копии.
-    Копии повреждённых файлов data_corrupted_* не удаляются.
-    """
+    """Оставляет не более BACKUP_LIMIT обычных резервных копий."""
     backup_dir = _backup_directory()
 
     if not os.path.isdir(backup_dir):
@@ -182,8 +176,7 @@ def load_data():
 
             if logger:
                 logger.critical(
-                    "data.json повреждён. "
-                    "Копия сохранена: %s",
+                    "data.json повреждён. Копия сохранена: %s",
                     backup_file,
                 )
 
@@ -246,8 +239,8 @@ def save_data(data):
                 file.flush()
                 os.fsync(file.fileno())
 
-            # Резервная копия полезна, но её ошибка не должна
-            # блокировать сохранение новых данных.
+            # Резервное копирование не должно мешать сохранению
+            # основного файла, если копию создать не удалось.
             if os.path.isfile(DATA_FILE):
                 try:
                     backup_file = _create_backup(
@@ -265,7 +258,7 @@ def save_data(data):
                             "Продолжаю сохранение основного файла."
                         )
 
-            # Атомарно заменяем основной файл.
+            # Атомарная замена основного файла.
             os.replace(temp_path, DATA_FILE)
             temp_path = None
 
