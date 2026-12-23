@@ -1,6 +1,4 @@
-
 # -*- coding: utf-8 -*-
-# pip install -U discord.py python-dotenv
 
 import os
 import re
@@ -25,10 +23,7 @@ from cogs.personnel import PersonalCaseView
 from cogs.supply import SupplyPanelView, SupplyDecideView
 from cogs.vacation import VacationPanelView, VacationDecideView
 from cogs.dismissal import DismissalPanelView, DismissalDecideView
-from cogs.warehouse import (
-    WarehousePanelView,
-    WarehouseDecideView,
-)
+from cogs.warehouse import WarehousePanelView, WarehouseDecideView
 
 
 # ============================================================
@@ -54,12 +49,40 @@ MSK = timezone(timedelta(hours=3))
 logger = logger_module.setup_logger()
 storage.configure_storage(DATA_FILE, logger)
 
+
+# ============================================================
+# ЗАГРУЗКА И ПРОВЕРКА ДАННЫХ
+# ============================================================
+
 data = storage.load_data()
 
-data.setdefault("statics", {})
-data.setdefault("panels", {})
-data.setdefault("join_dates", {})
-data.setdefault("blacklist", {})
+if not isinstance(data, dict):
+    logger.critical("Файл данных повреждён или имеет неверный формат.")
+    data = {}
+
+DATA_SECTIONS = (
+    "statics",
+    "panels",
+    "panel_channels",
+    "join_dates",
+    "blacklist",
+    "supply_requests",
+    "supply_decisions",
+)
+
+for section in DATA_SECTIONS:
+    if not isinstance(data.get(section), dict):
+        logger.warning(
+            "Раздел data.json '%s' восстановлен.",
+            section,
+        )
+        data[section] = {}
+
+try:
+    storage.save_data(data)
+except Exception:
+    logger.exception("Не удалось сохранить восстановленную структуру data.json.")
+
 
 STAFF_ROLE = "Штаб бригады"
 
@@ -171,6 +194,7 @@ CHANNEL_IDS = {
     "кадровый аудит": 1579974520624906291,
     "черный список": 1579974540413370478,
     "аудит склада": 1579974550181912659,
+    "поставок": 1579974470657900674,
 }
 
 
@@ -217,6 +241,9 @@ bot = VsrfBot(
 # ============================================================
 
 def save_data(d):
+    if not isinstance(d, dict):
+        raise TypeError("Ожидался словарь данных.")
+
     storage.save_data(d)
 
 
@@ -321,8 +348,24 @@ def get_field(embed, name):
 
 
 def get_org(user_id):
-    entry = data.setdefault("statics", {}).get(str(user_id), {})
-    return entry.get("org", "—")
+    statics = data.get("statics")
+
+    if not isinstance(statics, dict):
+        logger.error("Раздел statics повреждён.")
+        return "—"
+
+    entry = statics.get(str(user_id))
+
+    if not isinstance(entry, dict):
+        return "—"
+
+    organization = entry.get("org")
+
+    if not isinstance(organization, str):
+        return "—"
+
+    organization = organization.strip()
+    return organization if organization else "—"
 
 
 # ============================================================
@@ -330,11 +373,13 @@ def get_org(user_id):
 # ============================================================
 
 def add_to_blacklist(user_id: int):
+    if not isinstance(data.get("blacklist"), dict):
+        data["blacklist"] = {}
+
     expires_at = datetime.now(timezone.utc) + timedelta(
         days=BLACKLIST_DURATION_DAYS
     )
 
-    data.setdefault("blacklist", {})
     data["blacklist"][str(user_id)] = {
         "expires_at": expires_at.isoformat(),
     }
@@ -344,18 +389,29 @@ def add_to_blacklist(user_id: int):
 
 
 def remove_from_blacklist(user_id: int):
-    data.setdefault("blacklist", {})
+    if not isinstance(data.get("blacklist"), dict):
+        data["blacklist"] = {}
+
     data["blacklist"].pop(str(user_id), None)
     save_data(data)
 
 
 def is_blacklisted(user_id: int) -> bool:
-    entry = data.setdefault("blacklist", {}).get(str(user_id))
+    blacklist = data.get("blacklist")
+
+    if not isinstance(blacklist, dict):
+        logger.error("Раздел blacklist повреждён.")
+        return True
+
+    entry = blacklist.get(str(user_id))
 
     if not entry:
         return False
 
     try:
+        if not isinstance(entry, dict):
+            raise TypeError("Некорректная запись чёрного списка.")
+
         expires_at = datetime.fromisoformat(entry["expires_at"])
 
         if expires_at.tzinfo is None:
@@ -460,12 +516,10 @@ async def batch_edit(
         await member.edit(**edit_kwargs)
         return True
 
-    except discord.HTTPException as error:
-        logger.warning(
-            "Пакетное изменение участника %s не выполнено: %s. "
-            "Пробуем отдельные операции.",
+    except discord.HTTPException:
+        logger.exception(
+            "Пакетное изменение участника %s не выполнено.",
             member.id,
-            error,
         )
 
     roles_ok = True
@@ -477,12 +531,11 @@ async def batch_edit(
                 roles=roles,
                 reason=reason,
             )
-        except discord.HTTPException as error:
+        except discord.HTTPException:
             roles_ok = False
-            logger.error(
-                "Не удалось изменить роли участника %s: %s",
+            logger.exception(
+                "Не удалось изменить роли участника %s.",
                 member.id,
-                error,
             )
 
     if nick is not None:
@@ -491,12 +544,11 @@ async def batch_edit(
                 nick=nick,
                 reason=reason,
             )
-        except discord.HTTPException as error:
+        except discord.HTTPException:
             nick_ok = False
-            logger.error(
-                "Не удалось изменить ник участника %s: %s",
+            logger.exception(
+                "Не удалось изменить ник участника %s.",
                 member.id,
-                error,
             )
 
     return roles_ok and nick_ok
@@ -545,11 +597,12 @@ def clean_name(member):
 
 def unit_nick(member, unit_key):
     prefix = UNITS[unit_key]
+    name = clean_name(member)
 
     if prefix == "ССО":
-        return "ССО"
+        return f"ССО | {name}"[:32]
 
-    return f"{prefix} | {clean_name(member)}"[:32]
+    return f"{prefix} | {name}"[:32]
 
 
 async def staff_check(interaction) -> bool:
@@ -568,16 +621,42 @@ async def staff_check(interaction) -> bool:
 # ПАНЕЛИ
 # ============================================================
 
-
 _panel_lock = asyncio.Lock()
 
+
 async def post_panel(channel, key, embed, view):
+    if channel is None:
+        logger.error("Не указан канал для панели '%s'.", key)
+        return None
+
+    if not isinstance(data.get("panels"), dict):
+        data["panels"] = {}
+
+    if not isinstance(data.get("panel_channels"), dict):
+        data["panel_channels"] = {}
+
     async with _panel_lock:
-        old_id = data.setdefault("panels", {}).get(key)
+        old_id = data["panels"].get(key)
+        old_channel_id = data["panel_channels"].get(key)
 
         if old_id:
             try:
-                old_message = await channel.fetch_message(int(old_id))
+                old_channel = None
+
+                if old_channel_id:
+                    old_channel = bot.get_channel(int(old_channel_id))
+
+                    if old_channel is None:
+                        old_channel = await bot.fetch_channel(
+                            int(old_channel_id)
+                        )
+                else:
+                    old_channel = channel
+
+                old_message = await old_channel.fetch_message(
+                    int(old_id)
+                )
+
                 await old_message.delete()
 
             except discord.NotFound:
@@ -590,15 +669,19 @@ async def post_panel(channel, key, embed, view):
                 )
                 return None
 
-            except discord.HTTPException:
+            except (discord.HTTPException, ValueError, TypeError):
                 logger.exception(
-                    "Не удалось удалить старую панель '%s'.",
+                    "Ошибка удаления старой панели '%s'.",
                     key,
                 )
                 return None
 
         try:
-            message = await channel.send(embed=embed, view=view)
+            message = await channel.send(
+                embed=embed,
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
         except discord.HTTPException:
             logger.exception(
@@ -608,17 +691,17 @@ async def post_panel(channel, key, embed, view):
             return None
 
         data["panels"][key] = message.id
+        data["panel_channels"][key] = channel.id
 
         try:
             save_data(data)
         except Exception:
             logger.exception(
-                "Не удалось сохранить ID панели '%s'.",
+                "Панель '%s' опубликована, но её ID не удалось сохранить.",
                 key,
             )
 
         return message
-
 
 
 PANEL_EMBED = discord.Embed(
@@ -657,10 +740,15 @@ class PanelView(BaseView):
         super().__init__(timeout=None)
 
     async def _open_modal(self, interaction, modal):
-        saved = data["statics"].get(
-            str(interaction.user.id),
-            {},
-        )
+        statics = data.get("statics")
+
+        if not isinstance(statics, dict):
+            statics = {}
+
+        saved = statics.get(str(interaction.user.id), {})
+
+        if not isinstance(saved, dict):
+            saved = {}
 
         if hasattr(modal, "prefill"):
             modal.prefill(saved)
@@ -894,6 +982,7 @@ async def mark_decided(interaction, mark):
     async with lock:
         try:
             current = await message.channel.fetch_message(message.id)
+
         except discord.HTTPException:
             logger.exception(
                 "Не удалось получить сообщение заявки %s",
@@ -905,6 +994,7 @@ async def mark_decided(interaction, mark):
             try:
                 await current.edit(view=None)
                 return True
+
             except discord.HTTPException:
                 logger.exception(
                     "Не удалось убрать кнопки заявки %s",
@@ -928,8 +1018,6 @@ async def mark_decided(interaction, mark):
                 embed=embed,
                 view=None,
             )
-            await current.add_reaction(mark)
-            return True
 
         except discord.HTTPException:
             logger.exception(
@@ -937,6 +1025,16 @@ async def mark_decided(interaction, mark):
                 message.id,
             )
             return False
+
+        try:
+            await current.add_reaction(mark)
+        except discord.HTTPException:
+            logger.warning(
+                "Не удалось добавить реакцию к заявке %s.",
+                message.id,
+            )
+
+        return True
 
 
 # ============================================================
@@ -957,6 +1055,7 @@ async def personal_case(
 @bot.tree.command(
     name="панель",
     description="Отправить панель получения роли",
+    guild=discord.Object(id=GUILD_ID),
 )
 @app_commands.checks.has_permissions(administrator=True)
 @app_commands.checks.cooldown(1, 5.0)
@@ -1046,6 +1145,7 @@ async def on_app_command_error(
                 "Произошла ошибка при выполнении команды.",
                 ephemeral=True,
             )
+
     except discord.HTTPException:
         pass
 
@@ -1063,7 +1163,7 @@ PANEL_DEFS = [
     ),
     (
         "supply",
-        ("запросы поставок", "поставок"),
+        ("поставок",),
         SUPPLY_PANEL_EMBED,
         SupplyPanelView,
     ),
@@ -1099,13 +1199,21 @@ async def check_blacklist_expiration():
     if guild is None:
         return
 
-    blacklist = data.setdefault("blacklist", {})
+    blacklist = data.get("blacklist")
+
+    if not isinstance(blacklist, dict):
+        logger.error("Раздел blacklist повреждён.")
+        return
+
     now = datetime.now(timezone.utc)
 
     expired_users = []
 
     for user_id, entry in list(blacklist.items()):
         try:
+            if not isinstance(entry, dict):
+                raise TypeError("Некорректная запись.")
+
             expires_at = datetime.fromisoformat(entry["expires_at"])
 
             if expires_at.tzinfo is None:
@@ -1123,6 +1231,7 @@ async def check_blacklist_expiration():
     for user_id in expired_users:
         try:
             numeric_id = int(user_id)
+
         except (ValueError, TypeError):
             blacklist.pop(user_id, None)
             save_data(data)
@@ -1139,11 +1248,10 @@ async def check_blacklist_expiration():
                 save_data(data)
                 continue
 
-            except discord.HTTPException as error:
-                logger.warning(
-                    "Не удалось получить участника %s: %s",
+            except discord.HTTPException:
+                logger.exception(
+                    "Не удалось получить участника %s.",
                     user_id,
-                    error,
                 )
                 continue
 
@@ -1165,11 +1273,10 @@ async def check_blacklist_expiration():
 
             logger.info("Срок ЧС истёк: %s", user_id)
 
-        except discord.HTTPException as error:
-            logger.warning(
-                "Не удалось снять ЧС с %s: %s",
+        except discord.HTTPException:
+            logger.exception(
+                "Не удалось снять ЧС с %s.",
                 user_id,
-                error,
             )
 
 
@@ -1196,18 +1303,57 @@ async def on_ready():
         channel = find_channel(guild, *keywords)
 
         if channel is None:
-            logger.warning("Не найден канал панели '%s'.", key)
+            logger.warning(
+                "Не найден канал панели '%s'.",
+                key,
+            )
             continue
 
-        try:
-            await post_panel(
-                channel,
+        panels = data.get("panels", {})
+        panel_channels = data.get("panel_channels", {})
+
+        old_id = panels.get(key) if isinstance(panels, dict) else None
+        old_channel_id = (
+            panel_channels.get(key)
+            if isinstance(panel_channels, dict)
+            else None
+        )
+
+        if old_id and str(old_channel_id) == str(channel.id):
+            try:
+                old_message = await channel.fetch_message(int(old_id))
+
+                await old_message.edit(
+                    embed=embed,
+                    view=view_class(),
+                )
+                continue
+
+            except discord.NotFound:
+                logger.warning(
+                    "Панель '%s' удалена. Создаём новую.",
+                    key,
+                )
+
+            except discord.HTTPException:
+                logger.exception(
+                    "Не удалось проверить панель '%s'.",
+                    key,
+                )
+                continue
+
+        message = await post_panel(
+            channel,
+            key,
+            embed,
+            view_class(),
+        )
+
+        if message is None:
+            logger.error(
+                "Не удалось восстановить панель '%s'.",
                 key,
-                embed,
-                view_class(),
             )
-        except discord.HTTPException:
-            logger.exception("Не удалось разместить панель '%s'.", key)
 
     if not check_blacklist_expiration.is_running():
         check_blacklist_expiration.start()
@@ -1267,13 +1413,13 @@ personnel.configure_personnel(
 
 
 supply.configure_supply(
-    get_org,
-    post_panel,
-    SUPPLY_PANEL_EMBED,
-    staff_check,
-    parse_footer,
-    mark_decided,
-    MSK,
+    get_org=get_org,
+    post_panel=post_panel,
+    supply_panel_embed=SUPPLY_PANEL_EMBED,
+    staff_check=has_staff,
+    parse_footer=parse_footer,
+    mark_decided=mark_decided,
+    msk=MSK,
     data=data,
     save_data=save_data,
     is_blacklisted=is_blacklisted,

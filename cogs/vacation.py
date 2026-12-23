@@ -26,6 +26,7 @@ _msk = None
 _data = None
 _save_data = None
 _is_blacklisted = None
+_audit_send = None
 
 _decision_locks = {}
 _submission_locks = {}
@@ -49,12 +50,13 @@ def configure_vacation(
     data=None,
     save_data=None,
     is_blacklisted=None,
+    audit_send=None,
 ):
     global _get_saved_name, _clean_name, _get_static
     global _post_panel, _vacation_panel_embed
     global _staff_check, _parse_footer, _batch_edit
     global _mark_decided, _msk
-    global _data, _save_data, _is_blacklisted
+    global _data, _save_data, _is_blacklisted, _audit_send
 
     _get_saved_name = get_saved_name
     _clean_name = clean_name
@@ -70,6 +72,7 @@ def configure_vacation(
     _data = data
     _save_data = save_data
     _is_blacklisted = is_blacklisted
+    _audit_send = audit_send
 
 
 def _storage_ready():
@@ -122,10 +125,16 @@ def _get_decisions():
 
 def _get_lock(lock_dict, key):
     key = int(key)
-
     lock = lock_dict.get(key)
 
     if lock is None:
+        # Не удаляем занятые блокировки: это могло бы создать гонку.
+        if len(lock_dict) > 500:
+            for old_key, old_lock in list(lock_dict.items()):
+                if not old_lock.locked():
+                    lock_dict.pop(old_key, None)
+                if len(lock_dict) <= 300:
+                    break
         lock = asyncio.Lock()
         lock_dict[key] = lock
 
@@ -188,10 +197,16 @@ def _reserve_request(user_id):
 
     if isinstance(record, dict):
         status = record.get("status")
-        created_at = float(record.get("created_at", 0) or 0)
-        last_submission = float(
-            record.get("last_submission", 0) or 0
-        )
+        try:
+            created_at = float(record.get("created_at", 0) or 0)
+            last_submission = float(
+                record.get("last_submission", 0) or 0
+            )
+        except (TypeError, ValueError):
+            logger.warning("Повреждена запись отпуска пользователя %s.", user_id)
+            requests.pop(user_key, None)
+            created_at = 0
+            last_submission = 0
 
         if status in ("pending", "processing"):
             if now - created_at < PENDING_TIMEOUT:
@@ -275,6 +290,57 @@ async def _safe_post_panel(channel):
             "Не удалось опубликовать панель отпусков в канале %s",
             getattr(channel, "id", "unknown"),
         )
+
+
+async def _send_vacation_audit(interaction, applicant_id, status, message):
+    if not callable(_audit_send):
+        logger.error("Аудит отпусков не подключён к vacation.py.")
+        return False
+
+    member = interaction.guild.get_member(applicant_id)
+    if member is None:
+        try:
+            member = await interaction.guild.fetch_member(applicant_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            logger.exception(
+                "Не удалось получить участника %s для аудита отпуска.",
+                applicant_id,
+            )
+            return False
+
+    static = "Не указан"
+    try:
+        static = _get_static(applicant_id) or "Не указан"
+    except Exception:
+        logger.exception("Не удалось получить статик участника %s.", applicant_id)
+
+    description = (
+        f"{interaction.user.mention} "
+        f"{'одобрил' if status == 'approved' else 'отклонил'} "
+        f"запрос на отпуск участника {member.mention}."
+    )
+
+    try:
+        result = await _audit_send(
+            interaction.guild,
+            "ОТПУСК",
+            interaction.user,
+            member,
+            description,
+            static,
+            "Запрос на отпуск",
+            extra_fields=[
+                ("Решение", "Одобрено" if status == "approved" else "Отклонено"),
+                ("ID заявки", str(message.id)),
+            ],
+        )
+        if not result:
+            logger.error("Аудит решения по отпуску %s не отправлен.", message.id)
+            return False
+        return True
+    except Exception:
+        logger.exception("Ошибка отправки аудита отпуска %s.", message.id)
+        return False
 
 
 class VacationModal(BaseModal):
@@ -651,6 +717,8 @@ class VacationDecideView(BaseView):
 
             await interaction.response.defer(ephemeral=True)
 
+            member = interaction.guild.get_member(applicant_id)
+
             if emoji == "✅":
                 try:
                     member = (
@@ -810,6 +878,18 @@ class VacationDecideView(BaseView):
             if not _save():
                 logger.critical(
                     "Не удалось сохранить итоговое решение по отпуску %s.",
+                    message_id,
+                )
+
+            audit_ok = await _send_vacation_audit(
+                interaction,
+                applicant_id,
+                "approved" if emoji == "✅" else "denied",
+                message,
+            )
+            if not audit_ok:
+                logger.error(
+                    "Решение по отпуску %s применено, но аудит не подтверждён.",
                     message_id,
                 )
 

@@ -1,4 +1,3 @@
-
 import asyncio
 import logging
 import time
@@ -26,14 +25,11 @@ _is_blacklisted = None
 _decision_locks = {}
 _submission_locks = {}
 
-SUPPLY_TYPES = (
-    "ОБ-7",
-    "РЛС",
-    "ВС",
-)
+SUPPLY_TYPES = ("ОБ-7", "РЛС", "ВС")
 
 SUPPLY_COOLDOWN = 60
-PENDING_TIMEOUT = 24 * 60 * 60
+PENDING_TIMEOUT = 86400
+PROCESSING_TIMEOUT = 900
 
 
 def configure_supply(
@@ -71,10 +67,7 @@ def _storage_ready():
 
 def _save():
     if not _storage_ready():
-        logger.error(
-            "Хранилище поставок не подключено. "
-            "Проверь configure_supply в main.py."
-        )
+        logger.error("Хранилище поставок не подключено. Проверь configure_supply в main.py.")
         return False
 
     try:
@@ -85,36 +78,47 @@ def _save():
         return False
 
 
+def _storage_section(key):
+    if not _storage_ready():
+        return None
+
+    section = _data.get(key)
+
+    if not isinstance(section, dict):
+        logger.error("Некорректный формат раздела %s. Раздел восстановлен.", key)
+        section = {}
+        _data[key] = section
+
+        if not _save():
+            return None
+
+    return section
+
+
 def _get_requests():
-    if not isinstance(_data, dict):
-        return {}
-
-    requests = _data.setdefault("supply_requests", {})
-
-    if not isinstance(requests, dict):
-        logger.error("Некорректный формат supply_requests.")
-        requests = {}
-        _data["supply_requests"] = requests
-
-    return requests
+    return _storage_section("supply_requests")
 
 
 def _get_decisions():
-    if not isinstance(_data, dict):
-        return {}
+    return _storage_section("supply_decisions")
 
-    decisions = _data.setdefault("supply_decisions", {})
 
-    if not isinstance(decisions, dict):
-        logger.error("Некорректный формат supply_decisions.")
-        decisions = {}
-        _data["supply_decisions"] = decisions
+def _trim_locks(lock_map, limit=500, target=400):
+    if len(lock_map) <= limit:
+        return
 
-    return decisions
+    for key, lock in list(lock_map.items()):
+        if not lock.locked():
+            lock_map.pop(key, None)
+
+        if len(lock_map) <= target:
+            break
 
 
 def _get_lock(lock_dict, key):
     key = int(key)
+
+    _trim_locks(lock_dict)
 
     lock = lock_dict.get(key)
 
@@ -125,76 +129,58 @@ def _get_lock(lock_dict, key):
     return lock
 
 
-def _is_persistently_decided(message_id):
-    decisions = _get_decisions()
-
-    return str(message_id) in decisions
-
-
-def _is_decided(message):
-    if _is_persistently_decided(message.id):
-        return True
-
-    if not message.embeds:
-        return False
-
-    embed = message.embeds[0]
-    description = embed.description or ""
-
-    if "Рассмотрел -" in description:
-        return True
-
-    if not message.components:
-        return True
-
-    return False
-
-
 def _check_blacklist(user_id):
     if not callable(_is_blacklisted):
-        logger.error(
-            "Проверка ЧС не подключена к supply.py. "
-            "Запрос поставки заблокирован."
-        )
+        logger.error("Проверка ЧС не подключена к supply.py. Запрос заблокирован.")
         return True
 
     try:
         return bool(_is_blacklisted(user_id))
     except Exception:
-        logger.exception(
-            "Ошибка проверки ЧС пользователя %s.",
-            user_id,
-        )
+        logger.exception("Ошибка проверки ЧС пользователя %s.", user_id)
         return True
 
 
 def _reserve_request(user_id):
-    """
-    Резервирует заявку до отправки сообщения.
-    Не позволяет отправить несколько активных запросов.
-    """
     requests = _get_requests()
+
+    if requests is None:
+        return False, "Хранилище заявок недоступно."
+
     user_key = str(user_id)
     now = time.time()
 
     record = requests.get(user_key)
+    last_submission = 0.0
 
     if isinstance(record, dict):
         status = record.get("status")
-        created_at = record.get("created_at", 0)
 
-        if status in ("pending", "processing"):
-            if now - float(created_at or 0) < PENDING_TIMEOUT:
+        try:
+            created_at = float(record.get("created_at", 0) or 0)
+            last_submission = float(record.get("last_submission", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            created_at = 0.0
+            last_submission = 0.0
+
+        if status == "pending":
+            if now - created_at < PENDING_TIMEOUT:
                 return False, "У тебя уже есть необработанный запрос на поставку."
 
-            # Старый запрос завис более суток.
             requests.pop(user_key, None)
 
-        last_submission = float(
-            record.get("last_submission", 0) or 0
-        )
-    else:
-        last_submission = 0
+        elif status == "processing":
+            if now - created_at < PROCESSING_TIMEOUT:
+                return False, "Твой запрос сейчас обрабатывается. Попробуй позже."
+
+            logger.warning(
+                "Сброшена зависшая обработка поставки пользователя %s.",
+                user_id,
+            )
+            requests.pop(user_key, None)
+
+        elif status == "approved":
+            return False, "Твой запрос на поставку уже одобрен."
 
     remaining = SUPPLY_COOLDOWN - (now - last_submission)
 
@@ -220,21 +206,29 @@ def _reserve_request(user_id):
 
 def _release_failed_request(user_id):
     requests = _get_requests()
-    user_key = str(user_id)
 
-    requests.pop(user_key, None)
-    _save()
+    if requests is None:
+        return
+
+    user_key = str(user_id)
+    record = requests.get(user_key)
+
+    if isinstance(record, dict) and record.get("status") == "pending":
+        requests.pop(user_key, None)
+        _save()
 
 
 def _set_request_message(user_id, message_id):
     requests = _get_requests()
-    user_key = str(user_id)
 
-    record = requests.get(user_key)
+    if requests is None:
+        return False
 
-    if not isinstance(record, dict):
+    record = requests.get(str(user_id))
+
+    if not isinstance(record, dict) or record.get("status") != "pending":
         logger.error(
-            "Не найдена резервная запись поставки пользователя %s.",
+            "Не найдена активная резервная запись поставки пользователя %s.",
             user_id,
         )
         return False
@@ -244,7 +238,31 @@ def _set_request_message(user_id, message_id):
     return _save()
 
 
+def _is_decided(message):
+    decisions = _get_decisions()
+
+    record = None
+
+    if decisions is not None:
+        record = decisions.get(str(message.id))
+
+    if isinstance(record, dict) and record.get("status") in ("approved", "denied"):
+        return True
+
+    if not message.embeds:
+        return False
+
+    if "Рассмотрел -" in (message.embeds[0].description or ""):
+        return True
+
+    return not bool(message.components)
+
+
 async def _safe_post_panel(channel):
+    if not callable(_post_panel):
+        logger.error("Функция публикации панели поставок не настроена.")
+        return
+
     try:
         await _post_panel(
             channel,
@@ -293,24 +311,21 @@ class SupplyPanelView(BaseView):
     async def request(self, interaction, _):
         options = [
             discord.SelectOption(
-                label=supply_type,
-                value=supply_type,
+                label=item,
+                value=item,
             )
-            for supply_type in SUPPLY_TYPES
+            for item in SUPPLY_TYPES
         ]
 
         async def on_pick(sel_interaction):
-            if (
-                sel_interaction.guild is None
-                or sel_interaction.channel is None
-            ):
+            if sel_interaction.guild is None or sel_interaction.channel is None:
                 await sel_interaction.response.send_message(
                     "Запрос можно отправить только на сервере.",
                     ephemeral=True,
                 )
                 return
 
-            values = sel_interaction.data.get("values", [])
+            values = (sel_interaction.data or {}).get("values", [])
 
             if len(values) != 1 or values[0] not in SUPPLY_TYPES:
                 await sel_interaction.response.send_message(
@@ -324,8 +339,14 @@ class SupplyPanelView(BaseView):
 
             if _check_blacklist(user.id):
                 await sel_interaction.response.send_message(
-                    "Пользователи из чёрного списка не могут "
-                    "отправлять запросы на поставку.",
+                    "Пользователи из чёрного списка не могут отправлять запросы на поставку.",
+                    ephemeral=True,
+                )
+                return
+
+            if not callable(_get_org):
+                await sel_interaction.response.send_message(
+                    "Система определения организации не настроена.",
                     ephemeral=True,
                 )
                 return
@@ -345,8 +366,7 @@ class SupplyPanelView(BaseView):
                 or str(organization).strip() == "—"
             ):
                 await sel_interaction.response.send_message(
-                    "Не удалось определить твою организацию. "
-                    "Обратись в отдел кадров для проверки данных.",
+                    "Не удалось определить твою организацию. Обратись в отдел кадров для проверки данных.",
                     ephemeral=True,
                 )
                 return
@@ -354,19 +374,16 @@ class SupplyPanelView(BaseView):
             await sel_interaction.response.defer(ephemeral=True)
 
             async with _get_lock(_submission_locks, user.id):
-                # Повторная проверка непосредственно перед отправкой.
                 if _check_blacklist(user.id):
                     await sel_interaction.followup.send(
-                        "Ты находишься в чёрном списке. "
-                        "Запрос отправить нельзя.",
+                        "Ты находишься в чёрном списке. Запрос отправить нельзя.",
                         ephemeral=True,
                     )
                     return
 
                 if not _storage_ready():
                     await sel_interaction.followup.send(
-                        "Хранилище поставок не настроено. "
-                        "Обратись к администратору бота.",
+                        "Хранилище поставок не настроено. Обратись к администратору бота.",
                         ephemeral=True,
                     )
                     return
@@ -380,11 +397,13 @@ class SupplyPanelView(BaseView):
                     )
                     return
 
+                tz = _msk if _msk is not None else timezone.utc
+
                 emb = discord.Embed(
                     title="📦 Запрос поставки",
                     description=f"Запрос поставки от {user.mention}",
                     color=discord.Color.green(),
-                    timestamp=datetime.now(_msk),
+                    timestamp=datetime.now(tz),
                 )
 
                 emb.add_field(
@@ -416,35 +435,23 @@ class SupplyPanelView(BaseView):
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
 
-                except discord.Forbidden:
-                    _release_failed_request(user.id)
-
-                    await sel_interaction.followup.send(
-                        "Бот не может опубликовать запрос. "
-                        "Проверь права на отправку сообщений и "
-                        "встраивание ссылок.",
-                        ephemeral=True,
-                    )
-                    return
-
-                except discord.HTTPException:
-                    _release_failed_request(user.id)
-
+                except (discord.Forbidden, discord.HTTPException):
                     logger.exception(
                         "Не удалось отправить запрос поставки от %s",
                         user.id,
                     )
 
+                    _release_failed_request(user.id)
+
                     await sel_interaction.followup.send(
-                        "Не удалось отправить запрос. Попробуй позже.",
+                        "Бот не смог опубликовать запрос. Проверь права канала и попробуй позже.",
                         ephemeral=True,
                     )
                     return
 
                 if not _set_request_message(user.id, message.id):
                     logger.critical(
-                        "Сообщение поставки %s отправлено, "
-                        "но его ID не сохранён.",
+                        "Сообщение поставки %s отправлено, но его ID не сохранён.",
                         message.id,
                     )
 
@@ -469,12 +476,16 @@ class SupplyDecideView(BaseView):
         super().__init__(timeout=None)
 
     async def _common(self, interaction):
-        if (
-            interaction.guild is None
-            or interaction.message is None
-        ):
+        if interaction.guild is None or interaction.message is None:
             await interaction.response.send_message(
                 "Не удалось определить сервер или запрос.",
+                ephemeral=True,
+            )
+            return None
+
+        if not callable(_staff_check):
+            await interaction.response.send_message(
+                "Проверка прав временно недоступна.",
                 ephemeral=True,
             )
             return None
@@ -486,26 +497,28 @@ class SupplyDecideView(BaseView):
                 "Ошибка проверки прав при обработке поставки"
             )
 
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "Не удалось проверить права. Попробуй позже.",
-                    ephemeral=True,
-                )
-
+            await interaction.response.send_message(
+                "Не удалось проверить права. Попробуй позже.",
+                ephemeral=True,
+            )
             return None
 
         if not allowed:
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "Недостаточно прав для обработки запроса.",
-                    ephemeral=True,
-                )
+            await interaction.response.send_message(
+                "Недостаточно прав для обработки запроса.",
+                ephemeral=True,
+            )
+            return None
+
+        if not callable(_parse_footer):
+            await interaction.response.send_message(
+                "Проверка данных запроса временно недоступна.",
+                ephemeral=True,
+            )
             return None
 
         try:
-            applicant_id, request_type, _ = _parse_footer(
-                interaction.message
-            )
+            applicant_id, request_type, _ = _parse_footer(interaction.message)
         except Exception:
             logger.exception(
                 "Не удалось разобрать запрос поставки %s",
@@ -528,7 +541,7 @@ class SupplyDecideView(BaseView):
             )
             return None
 
-        return applicant_id
+        return int(applicant_id)
 
     async def _decide(self, interaction, emoji, result_text):
         applicant_id = await self._common(interaction)
@@ -548,12 +561,43 @@ class SupplyDecideView(BaseView):
                 return
 
             decisions = _get_decisions()
-            message_key = str(message_id)
 
-            # Сначала сохраняем блокировку решения на диск.
+            if decisions is None:
+                await interaction.response.send_message(
+                    "Хранилище решений недоступно.",
+                    ephemeral=True,
+                )
+                return
+
+            message_key = str(message_id)
+            existing = decisions.get(message_key)
+
+            if isinstance(existing, dict):
+                status = existing.get("status")
+
+                if status in ("approved", "denied"):
+                    await interaction.response.send_message(
+                        "Этот запрос уже был обработан.",
+                        ephemeral=True,
+                    )
+                    return
+
+                if status == "processing":
+                    try:
+                        age = time.time() - float(existing.get("created_at", 0))
+                    except (TypeError, ValueError):
+                        age = 0
+
+                    if age < PROCESSING_TIMEOUT:
+                        await interaction.response.send_message(
+                            "Этот запрос уже обрабатывается. Попробуй позже.",
+                            ephemeral=True,
+                        )
+                        return
+
             decisions[message_key] = {
                 "status": "processing",
-                "applicant_id": int(applicant_id),
+                "applicant_id": applicant_id,
                 "moderator_id": int(interaction.user.id),
                 "result": emoji,
                 "created_at": time.time(),
@@ -563,8 +607,7 @@ class SupplyDecideView(BaseView):
                 decisions.pop(message_key, None)
 
                 await interaction.response.send_message(
-                    "Не удалось сохранить решение. "
-                    "Запрос не был обработан.",
+                    "Не удалось сохранить решение. Запрос не был обработан.",
                     ephemeral=True,
                 )
                 return
@@ -572,6 +615,9 @@ class SupplyDecideView(BaseView):
             await interaction.response.defer(ephemeral=True)
 
             try:
+                if not callable(_mark_decided):
+                    raise RuntimeError("Функция завершения заявки не настроена.")
+
                 result = await _mark_decided(
                     interaction,
                     emoji,
@@ -587,8 +633,7 @@ class SupplyDecideView(BaseView):
                 _save()
 
                 await interaction.followup.send(
-                    "Не удалось отметить запрос как обработанный. "
-                    "Проверь права бота.",
+                    "Не удалось отметить запрос как обработанный. Проверь права бота.",
                     ephemeral=True,
                 )
                 return
@@ -598,8 +643,7 @@ class SupplyDecideView(BaseView):
                 _save()
 
                 await interaction.followup.send(
-                    "Не удалось завершить обработку запроса. "
-                    "Проверь сообщение и права бота.",
+                    "Не удалось завершить обработку запроса. Проверь сообщение и права бота.",
                     ephemeral=True,
                 )
                 return
@@ -607,17 +651,21 @@ class SupplyDecideView(BaseView):
             decisions[message_key]["status"] = (
                 "approved" if emoji == "✅" else "denied"
             )
+            decisions[message_key]["decided_at"] = time.time()
 
             if not _save():
                 logger.critical(
-                    "Не удалось сохранить окончательное решение "
-                    "по поставке %s.",
+                    "Не удалось сохранить окончательное решение по поставке %s.",
                     message_id,
                 )
 
             requests = _get_requests()
-            applicant_key = str(applicant_id)
-            request_record = requests.get(applicant_key)
+
+            request_record = (
+                requests.get(str(applicant_id))
+                if requests is not None
+                else None
+            )
 
             if (
                 isinstance(request_record, dict)
@@ -628,7 +676,12 @@ class SupplyDecideView(BaseView):
                 )
                 request_record["decided_at"] = time.time()
                 request_record["moderator_id"] = int(interaction.user.id)
-                _save()
+
+                if not _save():
+                    logger.error(
+                        "Не удалось сохранить статус запроса поставки %s.",
+                        message_id,
+                    )
 
             await interaction.followup.send(
                 result_text,

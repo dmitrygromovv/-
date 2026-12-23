@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 
 import json
 import logging
@@ -87,7 +88,6 @@ def _create_backup(source_file, prefix="data_backup"):
 
 
 def _prune_backups():
-    """Оставляет не более BACKUP_LIMIT обычных резервных копий."""
     backup_dir = _backup_directory()
 
     if not os.path.isdir(backup_dir):
@@ -119,7 +119,7 @@ def _prune_backups():
             except OSError:
                 if logger:
                     logger.warning(
-                        "Не удалось удалить старую резервную копию: %s",
+                        "Не удалось удалить старую копию: %s",
                         old_backup,
                     )
 
@@ -157,11 +157,13 @@ def load_data():
             UnicodeDecodeError,
             ValueError,
         ) as error:
+
             try:
                 backup_file = _create_backup(
                     DATA_FILE,
                     prefix="data_corrupted",
                 )
+
             except OSError as backup_error:
                 if logger:
                     logger.exception(
@@ -170,7 +172,7 @@ def load_data():
 
                 raise RuntimeError(
                     "Файл data.json повреждён, "
-                    "и резервную копию создать не удалось: "
+                    "резервную копию создать не удалось: "
                     f"{backup_error}"
                 ) from error
 
@@ -215,6 +217,7 @@ def save_data(data):
                 indent=2,
                 allow_nan=False,
             )
+
         except (TypeError, ValueError) as error:
             raise ValueError(
                 f"Не удалось сериализовать данные: {error}"
@@ -239,8 +242,6 @@ def save_data(data):
                 file.flush()
                 os.fsync(file.fileno())
 
-            # Резервное копирование не должно мешать сохранению
-            # основного файла, если копию создать не удалось.
             if os.path.isfile(DATA_FILE):
                 try:
                     backup_file = _create_backup(
@@ -258,7 +259,6 @@ def save_data(data):
                             "Продолжаю сохранение основного файла."
                         )
 
-            # Атомарная замена основного файла.
             os.replace(temp_path, DATA_FILE)
             temp_path = None
 

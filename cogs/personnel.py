@@ -86,10 +86,19 @@ def configure_personnel(
 def _get_lock(member_id):
     member_id = int(member_id)
 
-    if member_id not in _action_locks:
-        _action_locks[member_id] = asyncio.Lock()
+    # Удаляем свободные блокировки, чтобы словарь не рос бесконечно.
+    if len(_action_locks) > 300:
+        for old_id, old_lock in list(_action_locks.items()):
+            if not old_lock.locked():
+                _action_locks.pop(old_id, None)
+            if len(_action_locks) <= 200:
+                break
 
-    return _action_locks[member_id]
+    lock = _action_locks.get(member_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _action_locks[member_id] = lock
+    return lock
 
 
 async def _audit(*args, **kwargs):
@@ -159,16 +168,9 @@ def _has_staff_for_member(member):
     if member is None or member.guild is None:
         return False
 
-    staff_role = _find_role(member.guild, "штаб бригады")
-
-    if staff_role is None:
-        logger.error(
-            "Не найдена роль Штаба бригады при проверке участника %s.",
-            member.id,
-        )
-        return True
-
-    return staff_role in member.roles
+    # Точный ID роли «Штаб» из конфигурации сервера.
+    staff_role_id = 1579965755875790962
+    return any(role.id == staff_role_id for role in member.roles)
 
 
 async def _check_target(interaction, member):
@@ -240,6 +242,26 @@ async def _check_target(interaction, member):
         return False
 
     return True
+
+
+def _storage_section(name):
+    """Возвращает корректный словарь раздела, восстанавливая повреждённый тип."""
+    if not isinstance(_data, dict):
+        logger.error("Основное хранилище кадровых данных недоступно.")
+        return None
+
+    section = _data.get(name)
+    if not isinstance(section, dict):
+        logger.warning("Раздел data[%r] повреждён или отсутствует; создан новый.", name)
+        section = {}
+        _data[name] = section
+        try:
+            if callable(_save_data):
+                _save_data(_data)
+        except Exception:
+            logger.exception("Не удалось сохранить восстановленный раздел %s.", name)
+            return None
+    return section
 
 
 def _valid_name(name):
@@ -370,10 +392,8 @@ class EditCaseModal(BaseModal):
         self.member_id = member_id
         self.source_message = source_message
 
-        saved = _data.setdefault("statics", {}).get(
-            str(member_id),
-            {},
-        )
+        statics = _storage_section("statics") or {}
+        saved = statics.get(str(member_id), {})
 
         if not isinstance(saved, dict):
             saved = {}
@@ -417,10 +437,18 @@ class EditCaseModal(BaseModal):
             return
 
         async with _get_lock(self.member_id):
-            rec = _data.setdefault("statics", {}).setdefault(
-                str(self.member_id),
-                {},
-            )
+            statics = _storage_section("statics")
+            if statics is None:
+                await interaction.response.send_message(
+                    "Хранилище личных дел недоступно.",
+                    ephemeral=True,
+                )
+                return
+
+            rec = statics.get(str(self.member_id))
+            if rec is None:
+                rec = {}
+                statics[str(self.member_id)] = rec
 
             if not isinstance(rec, dict):
                 await interaction.response.send_message(
@@ -1147,10 +1175,8 @@ async def personal_case_impl(
         )
         return
 
-    join_date = _data.setdefault(
-        "join_dates",
-        {},
-    ).get(str(member.id))
+    join_dates = _storage_section("join_dates") or {}
+    join_date = join_dates.get(str(member.id))
 
     if not join_date and member.joined_at:
         join_date = member.joined_at.strftime("%d.%m.%Y")

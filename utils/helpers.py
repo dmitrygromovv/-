@@ -1,4 +1,3 @@
-
 def _get_static_entry(data, user_id: int):
     if not isinstance(data, dict):
         return None
@@ -53,4 +52,15 @@ def get_static(data, user_id: int):
 
     static = str(static).strip()
 
-    return static or "—"
+    if not static:
+        return "—"
+
+    # Защита от случайных Discord-упоминаний.
+    static = (
+        static
+        .replace("@", "@\u200b")
+        .replace("<", "‹")
+        .replace(">", "›")
+    )
+
+    return static

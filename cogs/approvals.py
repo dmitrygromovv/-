@@ -52,34 +52,49 @@ def configure_approvals(
 def _get_lock(message_id):
     message_id = str(message_id)
 
+    # Удаляем только свободные блокировки, не затрагивая активные операции.
+    if len(_decision_locks) > 300:
+        for key, lock in list(_decision_locks.items()):
+            if not lock.locked() and key != message_id:
+                _decision_locks.pop(key, None)
+            if len(_decision_locks) <= 200:
+                break
+
     if message_id not in _decision_locks:
         _decision_locks[message_id] = asyncio.Lock()
 
     return _decision_locks[message_id]
 
 
-def _get_decisions():
+def _storage_section(name):
     if not isinstance(_data, dict):
         raise RuntimeError("Хранилище данных не настроено.")
 
-    decisions = _data.setdefault("application_decisions", {})
+    section = _data.get(name)
+    if not isinstance(section, dict):
+        logger.warning("Раздел %s отсутствует или повреждён; создан заново.", name)
+        section = {}
+        _data[name] = section
+        _save_data(_data)
+    return section
 
-    if not isinstance(decisions, dict):
-        raise RuntimeError("Некорректное хранилище решений заявок.")
 
-    return decisions
+def _get_decisions():
+    return _storage_section("application_decisions")
 
 
 def _get_pending_applications():
-    if not isinstance(_data, dict):
-        raise RuntimeError("Хранилище данных не настроено.")
+    return _storage_section("pending_applications")
 
-    pending = _data.setdefault("pending_applications", {})
 
-    if not isinstance(pending, dict):
-        raise RuntimeError("Некорректное хранилище ожидающих заявок.")
-
-    return pending
+def _reset_processing(message_id):
+    """Разрешает повторную попытку, если одобрение не завершилось."""
+    decisions = _get_decisions()
+    key = str(message_id)
+    current = decisions.get(key)
+    if isinstance(current, dict) and current.get("status") == "processing":
+        decisions.pop(key, None)
+        _save_data(_data)
 
 
 def _parse_application(message):
@@ -177,12 +192,9 @@ def _is_protected_target(member):
         return True
 
     try:
-        staff_role = _find_role(
-            member.guild,
-            "штаб бригады",
-        )
-
-        if staff_role and staff_role in member.roles:
+        # Защита по постоянному ID роли Штаба, без поиска по подстроке имени.
+        staff_role_id = 1579965755875790962
+        if any(role.id == staff_role_id for role in member.roles):
             return True
 
     except Exception:
@@ -458,10 +470,7 @@ class ApproveView(BaseView):
 
         # После успешной выдачи ролей сохраняем личные данные.
         try:
-            statics = _data.setdefault("statics", {})
-
-            if not isinstance(statics, dict):
-                raise RuntimeError("Некорректный раздел statics.")
+            statics = _storage_section("statics")
 
             rec = statics.setdefault(
                 str(applicant_id),
@@ -477,10 +486,7 @@ class ApproveView(BaseView):
             if org != "—":
                 rec["org"] = str(org)
 
-            join_dates = _data.setdefault("join_dates", {})
-
-            if not isinstance(join_dates, dict):
-                raise RuntimeError("Некорректный раздел join_dates.")
+            join_dates = _storage_section("join_dates")
 
             join_dates.setdefault(
                 str(applicant_id),
@@ -501,12 +507,17 @@ class ApproveView(BaseView):
                 "Проверь хранилище вручную."
             )
 
-        # Кадровый аудит для ВС РФ и УКМБ.
-        if app_type in ("ВС РФ", "УКМБ"):
-            try:
-                audit_ok = await _audit_send(
+        # Фиксируем одобрение каждого типа заявки, а не только ВС РФ/УКМБ.
+        audit_category = {
+            "ВС РФ": "ТРУДОУСТРОЙСТВО",
+            "УКМБ": "ТРУДОУСТРОЙСТВО",
+            "ДОСТУП К ПОСТАВКАМ": "ДОСТУП К ПОСТАВКАМ",
+            "ГОС СОТРУДНИК": "ГОСУДАРСТВЕННЫЙ СОТРУДНИК",
+        }.get(app_type, "ОДОБРЕНИЕ ЗАЯВКИ")
+        try:
+            audit_ok = await _audit_send(
                     guild,
-                    "ТРУДОУСТРОЙСТВО",
+                    audit_category,
                     moderator,
                     member,
                     (
@@ -520,17 +531,17 @@ class ApproveView(BaseView):
                     ],
                 )
 
-                if not audit_ok:
-                    logger.error(
-                        "Не удалось отправить аудит приёма участника %s.",
-                        applicant_id,
-                    )
-
-            except Exception:
-                logger.exception(
-                    "Ошибка кадрового аудита участника %s.",
+            if not audit_ok:
+                logger.error(
+                    "Не удалось отправить аудит одобрения заявки участника %s.",
                     applicant_id,
                 )
+
+        except Exception:
+            logger.exception(
+                "Ошибка аудита одобрения заявки участника %s.",
+                applicant_id,
+            )
 
         return True, f"Заявка одобрена: {member.mention}"
 
@@ -621,14 +632,26 @@ class ApproveView(BaseView):
                     message_id,
                 )
 
+                try:
+                    _reset_processing(message_id)
+                except Exception:
+                    logger.exception(
+                        "Не удалось сбросить processing заявки %s.", message_id
+                    )
                 await interaction.followup.send(
-                    "Произошла ошибка при обработке заявки. "
-                    "Статус оставлен как processing для проверки.",
+                    "Произошла ошибка при обработке. Если роли не были выданы, "
+                    "заявку можно попробовать обработать повторно.",
                     ephemeral=True,
                 )
                 return
 
             if not success:
+                try:
+                    _reset_processing(message_id)
+                except Exception:
+                    logger.exception(
+                        "Не удалось сбросить processing заявки %s.", message_id
+                    )
                 await interaction.followup.send(
                     result_message,
                     ephemeral=True,
